@@ -110,9 +110,7 @@ class PendingEvictChunk:
     # group_idx -> content hash of each block at registration time. A block that
     # was reallocated and overwritten no longer matches, which keeps a stale
     # registration from copying another request's KV under this chunk's key.
-    block_hashes: dict[int, tuple[Any, ...]] = field(
-        default_factory=dict
-    )
+    block_hashes: dict[int, tuple[Any, ...]] = field(default_factory=dict)
     # False until the hashes were captured one step after registration: hashes
     # only exist after the forward pass that wrote the chunk, so they are read
     # on the following step.
@@ -714,7 +712,13 @@ class OffloadingConnectorScheduler:
         self._gpu_block_pool: BlockPool | None = None
         self._wb_logged_groups: set[int] = set()
 
-        self._events_tracker = OffloadingEventsTracker(spec.kv_events_config)
+        self._events_tracker = OffloadingEventsTracker(
+            spec.kv_events_config,
+            {
+                group.group_idx: group.kv_event_group_spec
+                for group in self.config.kv_group_configs
+            },
+        )
 
     def _maybe_observe_lookup_async_delay(
         self, req_status: RequestOffloadState
