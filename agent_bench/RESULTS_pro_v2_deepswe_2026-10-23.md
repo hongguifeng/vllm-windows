@@ -413,3 +413,124 @@ Maya 的**功能实现更完整**（f2p 90.9% vs 62.7%，主要靠 kysely），�
 | job 配置 | `~/deep-swe/maya-deepswe7.json` |
 | agent 配置 | `~/SWE-bench_Pro-os/v2/tooling/configs/host_maya_12346.yaml` |
 | 早前 4 并发试跑（作废，供对照） | `~/deep-swe/jobs/maya-deepswe4/`、`maya-deepswe5/`（`maya-deepswe6` 为解析配置试跑） |
+
+## 10. 追加：Qwen3.8-27B（W4A16 + int8 mlp 激活，单卡 170HX）Pro V2 20 题（2026-10-29）
+
+> 新臂：**Qwen3.8-27B-W4A16-AutoRound-fast**（compressed-tensors W4A16，MLP 额外走
+> int8 激活的 Marlin 路径）+ **DFlash2** drafter，单卡 CMP 170HX 64G，262,144 上下文，
+> KV 硬 pin 38 GiB。跑同一套 **Pro V2 20 题**、同一 harness、同一协议（xhigh/30000/200），
+> 目的是验证刚移植进来的 4 个上游修复与 12 个 carried 补丁在真实 agentic 负载下是否成立。
+
+### 10.1 配置
+
+| 项 | 值 |
+|---|---|
+| 模型 | `D:\models\Qwen3.8-27B-W4A16-AutoRound-fast`，drafter `Qwen3.8-27B-DFlash2-W4A16`（7 token，probabilistic） |
+| 引擎 | vLLM `0.29.1.dev0+g13e844c86.d20260926`（已打补丁的安装树），`--host 127.0.0.1 --port 8000` |
+| 关键参数 | `--max-model-len 262144`、`--kv-cache-memory-bytes 40802189312`（38 GiB pin）、`--max-num-seqs 8`、`--max-num-batched-tokens 2048`、`--async-scheduling`、`--reasoning-parser qwen3`、`max_cudagraph_capture_size 64` |
+| KV 实测 | **587,025 tokens**（fit 公式估 540,743），`Maximum concurrency for 262,144: 2.24x` → 每卡 2 并发 |
+| agent | `host_mini_swe:HostMiniSweAgent`（LLM 循环在 WSL 宿主机，容器只执行 bash） |
+| agent 配置 | `v2/tooling/configs/host_xhigh_200_27b.yaml`：`host_xhigh_200.yaml` 的逐字段克隆，**唯一改动 `model_kwargs.timeout=3600`** |
+| thinking | 服务端默认 `enable_thinking=false`，agent 每请求带 `chat_template_kwargs.enable_thinking=true` 覆写 |
+| 并发 | `-n 2`；`--agent-timeout-multiplier 2 --verifier-timeout-multiplier 2` |
+| 结果 | **17/20（85%）**；0 errored trial；0 上下文超限；20 个补丁全部非 0 字节 |
+
+### 10.2 结果（20 题）
+
+| 任务 | reward | 测试 P/总 | patch | agent | steps | 三臂对照（DeepSeek / AutoRound / EXL3） |
+|---|---:|---|---:|---:|---:|---|
+| ansible-0ea40e | **1** | 16/16 | 1.6 KB | 275 s | 22 | ✅✅✅ · 50 / 681 / 648 |
+| ansible-0fd887 | **1** | 30/30 | 2.2 KB | 483 s | 47 | ✅✅✅ · 116 / 379 / 436 |
+| ansible-106909 | **1** | 9/9 | 8.6 KB | 384 s | 39 | ✅✅✅ · 98 / 564 / 1130 |
+| ansible-11c177 | **1** | 1/1 | 1.1 KB | 248 s | 20 | ✅✅✅ · 31 / 333 / 359 |
+| **ansible-40ade1** | 0 | **38/48** | 22.2 KB | 1473 s | 61 | ✅✅❌ · 870 / 1098 / 2980 |
+| **ansible-b748ed** | 0 | **45/46** | 6.1 KB | 782 s | 54 | ✅❌✅ · 212 / 688 / 1457 |
+| **ansible-c1f2df** | **1** | 6/6 | 27.7 KB | 856 s | 56 | ✅**❌❌** · 165 / 539 / 1184 |
+| ansible-d33bed | **1** | 109/109 | 9.9 KB | 717 s | 72 | ✅✅✅ · 271 / 1581 / 2531 |
+| flipt-2ca5df | **1** | 14/14 | 22.7 KB | 2560 s | 140 | ✅✅✅ · 1084 / 1671 / 2485 |
+| flipt-3d5a34 | **1** | 5/5 | 19.9 KB | 1373 s | 123 | ✅✅✅ · 1131 / 2165 / 2494 |
+| teleport-1316e6 | **1** | 5/5 | 13.9 KB | 1022 s | 43 | ✅✅✅ · 496 / 1172 / 1151 |
+| openlibrary-00bec1 | **1** | 20/20 | 5.7 KB | 228 s | 25 | ✅✅✅ · 89 / 312 / 306 |
+| **openlibrary-03095f** | **1** | 3/3 | 2.4 KB | 290 s | 27 | ✅✅ · 82 / 405 / **0 字节捕获 bug** |
+| openlibrary-08ac40 | **1** | 128/128 | 12.6 KB | 591 s | 77 | ✅✅✅ · 161 / 626 / 1029 |
+| openlibrary-09865f | **1** | 13/13 | 7.0 KB | 346 s | 26 | ✅✅✅ · 131 / 462 / 789 |
+| openlibrary-0dc5b2 | **1** | 63/65（2 FAILED） | 7.3 KB | 659 s | 66 | ✅✅✅ · 211 / 795 / 1173 |
+| openlibrary-322d7a | **1** | 39/39 | 19.4 KB | 944 s | 53 | ✅✅✅ · 590 / 1560 / 2721 |
+| **openlibrary-53d376** | 0 | **7/8** | 8.1 KB | 586 s | 52 | ✅✅✅ · 305 / 849 / 1351 |
+| qutebrowser-01d1d1 | **1** | 49/55（1 FAILED, 5 SKIPPED） | 2.0 KB | 1261 s | 72 | ✅✅✅ · 191 / 856 / 1200 |
+| qutebrowser-0833b5 | **1** | 10/10 | 1.4 KB | 249 s | 30 | ✅✅✅ · 29 / 222 / 332 |
+
+分数：**27B 17/20（85%）**，DeepSeek 20/20，AutoRound 18/20，EXL3 17/20（修掉 §3.1 那个捕获 bug 后 18/20）。
+
+**配对检验**：与 AutoRound 的不一致对 b=1（`ansible-c1f2df`，27B 过 / AR 挂）、c=2
+（`ansible-40ade1`、`openlibrary-53d376`，AR 过 / 27B 挂），共同挂 1 题（`ansible-b748ed`），
+精确双侧 **p = 1.0**；与 DeepSeek 是 b=0 / c=3，**p = 0.25**。20 题的样本量下这个名次不构成结论。
+
+### 10.3 失败解剖
+
+| 任务 | 形态 | 挂掉的具体测试 |
+|---|---|---|
+| `ansible-40ade1`（mount_facts） | **改过头**：22.2 KB patch、61 步，把解析/列举/uuid/timeout 几条路径一起重写，行为与参考实现不一致 | `test_list_mounts[gen_vfstab_entries-#device]`、`test_list_mounts[gen_aix_filesystems_entries]`、`test_parse_mount_bin_stdout[node]`、`test_gen_mounts_by_sources[sources10/sources12]`、`test_get_partition_uuid`、`test_get_mount_size_timeout[error/warn/None/ignore]`（共 10 个）。EXL3 同题挂的是 `test_gen_mounts_by_sources`+`test_duplicate_source`；本题 `test_duplicate_source` **过了** |
+| `ansible-b748ed`（multipart 预处理） | **单测试近失**，与 AutoRound 3bpw 挂在同一个用例上 | `test_prepare_multipart`（45/46 过） |
+| `openlibrary-53d376` | **单测试近失**，三臂全过、本臂唯一的新失败 | `TestImportAuthor::test_last_match_on_surname_and_dates`（7/8 过） |
+
+两处反向证据：`ansible-c1f2df`（EXL3 与 AutoRound 共同失败的那道 F5 路由边界题）**本臂 6/6 全过**
+（27.7 KB patch，56 步）；`openlibrary-03095f`（EXL3 因自己 commit 被记成 0 字节补丁的那题）
+**本臂正常捕获 2.4 KB 并过**，且本轮 20 题的补丁最小 1,071 B、无一为 0 → 没有评测侧假失败。
+
+### 10.4 用时
+
+| 臂 | 题数 | 解出 | agent 中位 | agent 均值 | agent 范围 | verifier 中位 | 环境中位 |
+|---|---:|---:|---:|---:|---|---:|---:|
+| ProV2 · DeepSeek | 20 | 20 | 178 | 316 | 29–1131 | 16 | 3 |
+| ProV2 · AutoRound | 20 | 18 | 685 | 848 | 222–2165 | 15 | 3 |
+| ProV2 · EXL3 | 20 | 17 | 1162 | 1319 | 307–2980 | 16 | 3 |
+| **ProV2 · 27B** | 20 | **17** | **688** | **766** | 228–2560 | **34** | 3 |
+
+墙钟 **2 h 20 min**（04:25 → 06:45，`-n 2`）。agent 时长与 3bpw 臂基本持平、均值快 10%，
+比 EXL3 快 43%；verifier 中位 34 s 略高于往轮。
+
+### 10.5 服务端在这 2 h 20 min 里的表现（本轮真正要看的）
+
+| 指标 | 值 |
+|---|---|
+| 完成的请求（`engine-completion-log` 补丁逐条打出） | **1,196** |
+| 生成总量 / 平均 prompt | **1,503,126 tokens** / **70,310 tokens** |
+| 峰值 prompt / 峰值单次输出 | **179,975**（上限 262,144，全程未撞墙） / **30,000**（30k 预算被吃满） |
+| preempt / aborted | **0 / 0** |
+| Prefix cache 命中率（收尾行） | **98.0%** |
+| DFlash2 spec decode（收尾窗口） | Mean acceptance length **4.50**；逐位置 0.892/0.735/0.568/0.459/0.373/0.270/0.200；平均接受率 **50.0%**；accepted 64.6 t/s vs drafted 129.3 t/s |
+| WARNING | 16 条，均为已知无害项（Triton JIT ×4、`+rms_norm` 无效、drafter 不支持外部多模态 embedding、3 padding layers 60%、`max_num_scheduled_tokens`、mixed devices、默认采样参数） |
+| 启动阶段 | 服务端日志：`GPU KV cache size: 587,025 tokens`、`Sliding-window bucket(s) are the smallest`、`Graph capturing finished in 9 secs, took 1.30 GiB`、`Using MarlinLinearKernel` |
+
+结论：boot 时新接的 `port_wsl_patches.py --site --batch all` 把 12 个 carried 补丁全部报为
+`applied` 且 0 文件重写；四个新移植补丁（pinned-KV empty-cache、GDN accepted-bound、bench SSE
+keep-alive、compile-key knobs）在 2.5 小时真实 agentic 负载下 0 preempt、0 abort、0 上下文超限。
+
+### 10.6 本轮新踩的坑（与 §5、§9.5 合并参考）
+
+| 坑 | 现象 | 修法 |
+|---|---|---|
+| `wsl -e bash <script>` 是非登录 shell | `harbor: command not found`（rc 127），任务一个没跑 | 脚本里显式 `export PATH=$HOME/.local/bin:$PATH`（uv tool shim 目录） |
+| Windows PowerShell 5.1 | 剥掉 `--default-chat-template-kwargs` 的引号 → `api_server` exit 2；launcher 有硬守卫直接拒跑 | 用 `pwsh` 7+ 启动服务（本次已换成 pwsh） |
+| 配置漂移 | 直接改 `host_xhigh_200.yaml` 会让往轮臂不再可比 | 逐字段克隆一份 `host_xhigh_200_27b.yaml`，只加 `timeout: 3600` |
+| Harbor artifact 源重叠警告 | `'/logs/artifacts'` 与 `'/logs/artifacts/model.patch'` 映射到同一位置（上轮 meriyah 首轮的 collision 即此） | Pro V2 侧未受影响（20 题补丁全非 0）；DeepSWE 侧靠 commit-aware agent + `git diff base HEAD` 计分，不依赖这个收集路径 |
+
+### 10.7 Caveats
+
+- 单次运行、20 题子集；与 AutoRound 的 McNemar p=1.0、与 DeepSeek p=0.25 → 名次不可当结论。
+- **Pro V2 的 reward 规则只看目标测试**：`openlibrary-0dc5b2` reward=1 但仍有 2 个 FAILED，
+  `qutebrowser-01d1d1` reward=1 但 1 FAILED + 5 SKIPPED。“reward=1”不等于“全部测试通过”。
+- 本臂与 3bpw 臂不是严格同条件：模型不同（27B W4A16 + int8 mlp vs Qwen3.8-Flash-Next 3bpw），
+  上下文上限相同（262,144），卡型相同（单卡 170HX），协议相同。
+- Pro V2 对强模型偏饱和，20 题按仓库分层挑选（ansible / openlibrary / qutebrowser 为主）。
+
+### 10.8 产物
+
+| 内容 | 路径 |
+|---|---|
+| Pro V2 · 27B 20 题 | `~/SWE-bench_Pro-os/jobs/pro20-27b/` |
+| 启动器 / 日志 | `~/SWE-bench_Pro-os/run_pro20_27b.sh`、`~/SWE-bench_Pro-os/pro20-27b.log` |
+| agent 配置 | `~/SWE-bench_Pro-os/v2/tooling/configs/host_xhigh_200_27b.yaml` |
+| 抽取工具（本仓库） | `_dev/probe/_pro20_27b_status.py`、`_pro20_27b_anatomy.py`、`_pro20_27b_failed_tests.py`、`_mk27b_cfg.py`、`_run_pro20_27b.sh`、`_timings.py`（新增 `ProV2-27B` 臂） |
+| 服务端日志 | `_dev/out/logs/serve_20261029_033439.log` |
