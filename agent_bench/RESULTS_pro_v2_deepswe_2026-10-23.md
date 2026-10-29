@@ -14,6 +14,8 @@
 
 > **2026-10-26 追加**：本机自持的 **Maya-M**（GLM-5.3-Flash 2-bit 量化，2×CMP 170HX）在**同一套 DeepSWE 10 题**上跑到 **3/10**，但目标测试 **721/790（91.3%）**通过，且**没有一题因 262k 上下文超限**。详见 §9。
 
+> **2026-10-29 追加**：**Qwen3.8-27B**（W4A16 + MLP int8 激活，单卡 170HX + DFlash2）在 **Pro V2 20 题**上 **17/20（85%）**（§10），在**同一套 DeepSWE 10 题**上 **4/10（40%）**，但目标测试 **777/790（98.4%）**通过、**0 个上下文超限、0 个 errored trial、0 个"未实现"形态**，且服务端在 3 h 18 min 负载里 **0 preempt / 0 abort**（§11）。
+
 - Pro V2 对 DeepSeek 已接近天花板（20/20，42 分钟）；AutoRound 18/20，EXL3 17/20，
   其中 EXL3 有 1 题是评测侧补丁捕获 bug 导致的假失败（`openlibrary-03095f`，详见 §3.1），
   修正后两者基本持平。
@@ -485,10 +487,11 @@ Maya 的**功能实现更完整**（f2p 90.9% vs 62.7%，主要靠 kysely），�
 | ProV2 · DeepSeek | 20 | 20 | 178 | 316 | 29–1131 | 16 | 3 |
 | ProV2 · AutoRound | 20 | 18 | 685 | 848 | 222–2165 | 15 | 3 |
 | ProV2 · EXL3 | 20 | 17 | 1162 | 1319 | 307–2980 | 16 | 3 |
-| **ProV2 · 27B** | 20 | **17** | **688** | **766** | 228–2560 | **34** | 3 |
+| **ProV2 · 27B** | 20 | **17** | **625** | **766** | 228–2560 | **20** | 3 |
 
 墙钟 **2 h 20 min**（04:25 → 06:45，`-n 2`）。agent 时长与 3bpw 臂基本持平、均值快 10%，
-比 EXL3 快 43%；verifier 中位 34 s 略高于往轮。
+比 EXL3 快 43%；verifier 中位 20 s。本行的中位/均值/范围与 verifier、环境时间由
+`_dev/probe/_timings.py`（已加入 `ProV2-27B` 与 `DeepSWE-27B` 两个臂）与往轮同一口径算出。
 
 ### 10.5 服务端在这 2 h 20 min 里的表现（本轮真正要看的）
 
@@ -534,3 +537,119 @@ keep-alive、compile-key knobs）在 2.5 小时真实 agentic 负载下 0 preemp
 | agent 配置 | `~/SWE-bench_Pro-os/v2/tooling/configs/host_xhigh_200_27b.yaml` |
 | 抽取工具（本仓库） | `_dev/probe/_pro20_27b_status.py`、`_pro20_27b_anatomy.py`、`_pro20_27b_failed_tests.py`、`_mk27b_cfg.py`、`_run_pro20_27b.sh`、`_timings.py`（新增 `ProV2-27B` 臂） |
 | 服务端日志 | `_dev/out/logs/serve_20261029_033439.log` |
+
+## 11. 追加：Qwen3.8-27B（W4A16 + int8 mlp 激活，单卡 170HX）DeepSWE seed-0 10 题（2026-10-29）
+
+> 与 §10 同一个服务端、同一份已打补丁的安装树（`127.0.0.1:8000`，262,144 上下文，
+> KV pin 38 GiB，DFlash2 drafter），换到**同一套 DeepSWE seed-0 10 题**、同一 harness
+> （`deep_host_agent:CommitHostMiniSwe`，commit-aware）、同一协议
+> （xhigh / 30000 token / 200 步，temperature 0），并发 `-n 2`。
+> 目的：看这套引擎在**长上下文 + 大 diff** 的题型上是否仍然稳，以及 DeepSWE 的
+> 失败形态与 AutoRound 臂是否同类。
+
+### 11.1 逐题结果
+
+| 任务 | reward | f2p | p2p | patch | agent | steps | 对照（DeepSeek / AutoRound 3bpw） |
+|---|---:|---:|---:|---:|---:|---:|---|
+| arcane-drift-detection-baselines | **1** | 82/82 | 2/2 | 87.4 KB | 2556 s | 149 | ✅✅ · 82/82 / 82/82 |
+| **bandit-structured-nosec-directives** | 0 | **67/69** | **281/282** | 35.5 KB | 3008 s | 92 | ❌❌ · 65/69 / 69/69（AR 另破坏 1 个 p2p） |
+| **effect-sse-httpapi-streaming** | 0 | **44/47** | 70/70 | 32.5 KB | 2132 s | 159 | ❌ DS **0/47 未实现** · AR 撞 262k（无细粒度数） |
+| **go-critic-doc-link-checker** | 0 | **2/3** | 15/16 | 15.7 KB | 1387 s | 95 | ✅✅ · 3/3 / 3/3 |
+| koota-entity-snapshot-rollback | **1** | 84/84 | 47/47 | 64.0 KB | 1521 s | 104 | ✅ DS 84/84 · AR ❌ 80/84 |
+| kysely-window-grouping-helpers | **1** | 254/254 | 22/22 | 86.2 KB | 1274 s | 137 | ✅ DS 254/254 · AR ❌ **0/254 未实现** |
+| **langchain-request-coalescing** | 0 | **47/50** | 232/232 | 43.9 KB | 1373 s | 107 | ✅ DS 50/50 · AR ❌ 49/50 |
+| **meriyah-explicit-resource-declarations** | 0 | **46/49** | 51469/51469 | 47.9 KB | 4651 s | 141 | ❌ DS 45/49 · AR 撞 262k |
+| true-myth-iterable-collection-combinators | **1** | 96/96 | 561/561 | 78.5 KB | 2819 s | 90 | ✅✅ · 96/96 / 96/96 |
+| **vitest-duration-sharding** | 0 | **55/56** | 24/24 | 60.5 KB | 1443 s | 168 | ✅✅ · 56/56 / 56/56 |
+
+分数与细粒度：**4/10（40%）**；按题 f2p 比率取均值 **94.3%**；f2p 测试总数 **777/790（98.4%）**；
+p2p **52,723/52,725（99.996%）**；步数中位 105.5、均值 117（范围 90–168）。
+对照：DeepSeek 7/10，按题 f2p 均值 **78.6%**、总测试 635/790（80.4%）；
+AutoRound 4/10，按题 f2p 均值 **86.6%**（effect/meriyah 因撞墙没有细粒度数，按 8 题计）。
+
+**配对检验**（同题集逐题 reward 配对）：与 AutoRound 不一致对 b=2
+（`go-critic`、`vitest` AR 过 / 27B 挂）、c=2（`koota`、`kysely` 27B 过 / AR 挂），
+精确双侧 **p = 1.0**：同分但解的题完全不同。与 DeepSeek 是 b=3
+（`go-critic`、`langchain`、`vitest`）/ c=0，**p = 0.25**。
+
+### 11.2 失败解剖：与 AutoRound 臂**不是同一种失败**
+
+6 个失败里 **5 个是差 1–3 个目标测试的近失**，1 个（bandit）是近失**再加** 1 个 p2p 回归；
+**0 个"未实现"**、**0 个上下文超限**、**0 个 errored trial**，10 个补丁全部非 0（最小 15.7 KB）。
+AutoRound 那一轮的 6 个失败里有 2 个是 262k 协议墙、1 个是 0/254 完全没实现。
+
+| 任务 | 形态 | 说明 |
+|---|---|---|
+| `bandit` | **近失 + 回归** | f2p 差 2 个（67/69，DeepSeek 差 4 个、AutoRound 全过），同时破坏 1 个 p2p（281/282）——与 AutoRound 同一类回归 |
+| `effect-sse` | **近失** | 44/47、p2p 70/70 全过。DeepSeek 在这题是 0/47 的"完全没实现"，AutoRound 在 262k 上撞墙；本臂是三个臂里唯一把它写到差 3 个测试的 |
+| `go-critic` | **近失 + 回归** | f2p 2/3，p2p 也差 1 个（15/16）；DeepSeek 与 AutoRound 都是 3/3 |
+| `langchain` | **近失** | 47/50，p2p 232/232 全过；AutoRound 49/50 同形态、DeepSeek 全过 |
+| `meriyah` | **近失** | 46/49（DeepSeek 45/49，本臂更好），p2p **51,469/51,469 全过**；agent 4,651 s 是全场最长，AutoRound 两轮都撞 262k |
+| `vitest` | **单测试近失** | 55/56，p2p 24/24；DeepSeek 与 AutoRound 全过 |
+
+反向证据（本臂做到、往轮没做到）：`koota` 84/84（AutoRound 80/84）、
+`kysely` 254/254（AutoRound **0/254**，agent 根本没产出相关改动）、
+`effect-sse` 从 DeepSeek 的 0/47 变成 44/47、`meriyah` 从 AutoRound 的撞墙变成跑完并 46/49。
+
+### 11.3 上下文与 30k 输出预算（对照 §3.2.1 的 262k 墙）
+
+| 指标 | 值 |
+|---|---|
+| 窗口内峰值 prompt | **261,129**（上限 262,144，未越界） |
+| `ContextWindowExceededError` trial 数 | **0**（AutoRound 臂的 `meriyah` 正是此错） |
+| `finish_reason=length` 请求数 | **19**（30,000 token 输出预算被吃满） |
+| 最长单请求 | prompt 256,147 / 输出 266 / elapsed 564.8 s；另有一次 183,127 + 30,000，823.9 s |
+
+同样的 262,144 上限、同样的 `max_tokens=30000`，本臂没有一题撞墙；AutoRound 那两题
+（`effect` 232,145+30,000、`meriyah` 246,145+16,000）都是历史长度先顶到边上。
+差别来自对话历史的增长幅度，不是参数：调 `max_tokens` 只是挪墙（§3.2.1 已经验证过）。
+
+### 11.4 用时
+
+| 臂 | 题数 | 解出 | agent 中位 | agent 均值 | agent 范围 | verifier 中位 | 环境中位 |
+|---|---:|---:|---:|---:|---|---:|---:|
+| DeepSWE · DeepSeek | 10 | 7 | 592 | 672 | 260–1710 | 43 | 153 |
+| DeepSWE · AutoRound | 8（有结果） | 4 | 1319 | 1345 | 794–1985 | 50 | 4 |
+| **DeepSWE · 27B** | 10 | **4** | **1826** | **2216** | 1274–4651 | **42** | 3 |
+
+墙钟 **3 h 18 min**（08:34:19 → 11:52:03，`-n 2`，0 重试、0 取消），
+其中模型时间合计 **22,164 s（6 h 9 min）**。agent 中位比 AutoRound 高 38%、均值高 65%，
+约为 DeepSeek 的 3.1 倍；环境中位 3 s（镜像已缓存，往轮 DeepSeek 是 153 s）。
+
+### 11.5 服务端在这 3 h 18 min 里的表现
+
+| 指标 | 值 |
+|---|---|
+| 完成的请求（`engine-completion-log` 逐条打出） | **1,287** |
+| 生成总量 / 平均 prompt | **1,549,499 tokens** / **122,045 tokens** |
+| 峰值 prompt / 峰值单次输出 | **261,129** / **30,000** |
+| 单请求 elapsed 中位 / p90 / 最长 | **3.8 s** / **24.9 s** / **823.9 s** |
+| preempt / abort / 上下文超限 | **0 / 0 / 0** |
+| Prefix cache 命中率（收尾行） | **97.9%** |
+| DFlash2 接受长度（窗口内均值 / 最大） | **5.79 / 8.00**；最佳一段逐位置 0.977/0.943/0.894/0.871/0.829/0.795/0.753，接受率 **86.6%** |
+
+比 Pro V2 窗口更长的 prompt（122k vs 70k 平均）配上了更高的接受长度（5.79 vs 4.50）：
+DeepSWE 的历史更长、前缀复用更多，DFlash2 在长上下文里没有掉链；GDN accepted-bound
+补丁（§A2）正是在这种长 state-row 场景下起作用的路径。
+
+### 11.6 Caveats
+
+- DeepSWE 的 reward 是**全有或全无**：f2p 44/47 也记 0，所以 "4/10" 明显低估细粒度完成度
+  （按题比率均值 94.3%、总测试 98.4%）。
+- 单次运行、10 题；与 AutoRound 的 McNemar p=1.0、与 DeepSeek p=0.25 → 名次不能当结论。
+- 本臂与 AutoRound 臂不是严格同条件：本臂单卡 2 并发，AutoRound 臂双卡各 2 并发；
+  题集、harness、协议、服务端上限一致。
+- `meriyah` 的 p2p 测试集有 51,469 项，单题 verifier 与 agent 时间都被显著拉长。
+- 本轮由 `~/deep-swe/run_dswe_27b.sh` 启动（seed-0 canonical 10 题）；仓库内的
+  `_dev/probe/_run_dswe_27b.sh` 先前那版把题名列错（写成了另一套 10 题，跑出来不可比），
+  已在 `50d92f1d6a` 改回同一题集并改用 `-p tasks`。
+
+### 11.7 产物
+
+| 内容 | 路径 |
+|---|---|
+| DeepSWE · 27B 10 题 | `~/deep-swe/jobs/dswe-27b/` |
+| 启动器 / 日志 | `~/deep-swe/run_dswe_27b.sh`、`~/deep-swe/dswe-27b.log` |
+| agent 配置 | 与 §10 同一个 `host_xhigh_200_27b.yaml`（`step_limit=200` 由命令行传入） |
+| 抽取工具（本仓库） | `_dev/probe/_dswe_27b_status.py`、`_dswe_27b_anatomy.py`、`_run_dswe_27b.sh`、`_timings.py`（新增 `DeepSWE-27B` 臂，DeepSWE 的 reward 改从 `result.json` 读） |
+| 服务端日志 | `_dev/out/logs/serve_20261029_033439.log`（同一份日志，Pro V2 与 DeepSWE 两个窗口） |

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
 #!/usr/bin/env python3
 """Extract per-trial phase timings from Harbor/Pier job directories."""
 
@@ -12,8 +15,13 @@ DSWE = "/home/hong/deep-swe/jobs"
 ARMS = {
     "ProV2-DeepSeek": ("swebench-pro", ["pro20-ds"]),
     "ProV2-EXL3": ("swebench-pro", ["pro20-exl3", "pro20-exl3-rest2"]),
-    "ProV2-AutoRound": ("swebench-pro", ["pro20-ar1", "pro20-ar1b", "pro20-ar2", "pro20-ar2b"]),
+    "ProV2-AutoRound": (
+        "swebench-pro",
+        ["pro20-ar1", "pro20-ar1b", "pro20-ar2", "pro20-ar2b"],
+    ),
+    "ProV2-27B": ("swebench-pro", ["pro20-27b"]),
     "DeepSWE-DeepSeek": ("datacurve", ["dswe-ds3"]),
+    "DeepSWE-27B": ("datacurve", ["dswe-27b"]),
 }
 
 
@@ -33,7 +41,8 @@ def seconds(block):
 def task_id(trial_dir):
     cfg = os.path.join(trial_dir, "config.json")
     try:
-        return json.load(open(cfg))["task"]["path"].split("/")[-1]
+        with open(cfg, encoding="utf-8") as handle:
+            return json.load(handle)["task"]["path"].split("/")[-1]
     except Exception:
         return os.path.basename(trial_dir)
 
@@ -51,11 +60,19 @@ def main():
                 result_path = os.path.join(trial, "result.json")
                 if not os.path.exists(result_path):
                     continue
-                data = json.load(open(result_path))
+                with open(result_path, encoding="utf-8") as handle:
+                    data = json.load(handle)
                 reward_path = os.path.join(trial, "verifier", "reward.txt")
                 reward = None
                 if os.path.exists(reward_path):
-                    reward = open(reward_path).read().strip()
+                    with open(reward_path, encoding="utf-8") as handle:
+                        reward = handle.read().strip()
+                else:
+                    # DeepSWE writes rewards into the trial result instead of a
+                    # reward.txt next to the verifier output.
+                    rewards = (data.get("verifier_result") or {}).get("rewards") or {}
+                    if "reward" in rewards:
+                        reward = str(rewards["reward"])
                 rows.append(
                     {
                         "task": task_id(trial),
