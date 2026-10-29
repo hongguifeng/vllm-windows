@@ -175,6 +175,24 @@ def stage_long(args):
         )
 
 
+def stage_decrate(args):
+    """Single stream, long output: the window from the first token to the last one
+    holds (out - tokens in the first chunk), so out / (total - ttft) is accurate to
+    better than 1% once out is in the thousands."""
+    print("prompt_len  ttft_s  prefill_tok_s  decode_tok_s  out")
+    for length in (1024, 8192, 32768, 100000, 160000, 200000):
+        res = stream_once(length, args.out)
+        if "error" in res:
+            print(f"{length:>9}  ERROR {res['error']}")
+            continue
+        span = res["total"] - res["ttft"]
+        rate = res["out"] / span if span > 0.5 else 0.0
+        print(
+            f"{length:>9}  {res['ttft']:>7.2f}  {length / res['ttft']:>13.0f}"
+            f"  {rate:>12.1f}  {res['out']}"
+        )
+
+
 def stage_raw(args):
     """Single stream at temperature 1: the drafter's proposals almost never match,
     so this is the decode cost with no speculative boost."""
@@ -213,14 +231,19 @@ def main():
     parser.add_argument("--short", type=int, default=128)
     parser.add_argument("--reps", type=int, default=3)
     parser.add_argument("--temp", type=float, default=0.0)
+    parser.add_argument("--url", default=URL)
+    parser.add_argument("--model", default=MODEL)
     args = parser.parse_args()
     globals()["TEMP"] = args.temp
+    globals()["URL"] = args.url
+    globals()["MODEL"] = args.model
     if args.prompt + args.out > MAX_LEN:
         raise SystemExit(f"prompt {args.prompt} + out {args.out} exceeds {MAX_LEN}")
     stages = {
         "prefill": stage_prefill,
         "decode": stage_decode,
         "long": stage_long,
+        "decrate": stage_decrate,
         "raw": stage_raw,
         "cap": stage_cap,
     }
