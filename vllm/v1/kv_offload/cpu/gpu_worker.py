@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import functools
+import os
+import sys
 import time
 from collections import deque
 from collections.abc import Sequence
@@ -200,6 +202,17 @@ MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
 
 def pin_mmap_region(region: SharedOffloadRegion) -> None:
     """Register row-aligned chunks, rolling back on failure."""
+    if sys.platform == "win32" and os.environ.get("VLLM_KV_OFFLOAD_PIN_MMAP") != "1":
+        # cudaHostRegister on a file-backed mapping returns success on Windows
+        # but the resulting GPU mapping faults (illegal memory access) on the
+        # first KV block copied through it, and a larger host than 96 GB is
+        # enough to make the 17 GiB registration succeed. Keep it pageable;
+        # set VLLM_KV_OFFLOAD_PIN_MMAP=1 to try the pinned path anyway.
+        logger.info(
+            "Skipping mmap host registration on Windows (the region stays "
+            "pageable; see VLLM_KV_OFFLOAD_PIN_MMAP)"
+        )
+        return
     if not current_platform.is_cuda_alike():
         logger.info(
             "Skipping mmap host registration on %s; cudaHostRegister is only "
@@ -927,3 +940,4 @@ class CPUOffloadingWorker(OffloadingWorker):
                     )
             self._mmap_region.cleanup()
             self._mmap_region = None
+

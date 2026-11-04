@@ -835,3 +835,55 @@ Initialized PLE ... quantization_method=Qwen4ExpPLEFp8EmbeddingMethod, pinned=Tr
 主机 FP8 表在**短上下文 + 长上下文单并发**上都不输 SSD，短上下文还快 10~16%；
 代价是 47.68 GiB 常驻内存、单服务、以及 SSD 路径当前不能用。最终是否保留，
 等 SSD 崩溃问题查清后再定。
+
+### 12.6 SSD 崩溃排查记录（2026-11-04 晚）
+
+现象：SSD 臂长上下文请求触发 `CUDA error: an illegal memory access`，
+栈停在 `ple_ssd._read_and_copy` 的 `_ids_ready.synchronize()`（异步错误的报告点）。
+
+已排除（每项都实测）：
+
+| 假设 | 测试 | 结果 |
+|---|---|---|
+| 磁盘满（用户怀疑） | 清理后 D: 剩 136 GiB 重试 | 仍崩 |
+| 这轮的代码 | 回滚到特性前构建（11-03 同款） | 仍崩 |
+| 草稿/DFlash | 主机表臂跑同一 DFlash-7、32k/100k 正常 | 排除 |
+| 单卡/插槽 | GPU1 与 GPU2 各跑一次 | 都崩 |
+| GPU 状态被污染 | 重启机器后重试 | 仍崩 |
+| 驱动变化 | `nvidia-smi` 610.88，与 11-03 相同 | 排除 |
+| PLE SSD 原生 DLL | 文件时间 2026-10-02，未变 | 排除 |
+| 主机内存静默错误 | 32 GiB × 3 轮 pattern 校验 | 全 pass |
+| 是否只在长上下文 | 开 `VLLM_PLE_SSD_STATS=1` 打 8k | **8k 也崩**，scheduler dump 显示 `step_counter=0`、prefix queries 8129、hits 0 |
+
+结论：**不是长度阈值，是 PLE SSD 路径在第一次 prefill 就失败**；IMA 是下游症状。
+下一步需要 GPU 级定位（`CUDA_LAUNCH_BLOCKING=1` 或 compute-sanitizer 抓出错 kernel），
+属于独立 triage。当前生产保持主机 FP8 表配置（`:9393`，更快且稳定）。
+
+### 12.7 根因：KV offload 的 mmap region 被 pin 住后非法访问（2026-11-04 22:40）
+
+决定性测试：SSD 臂加 `-KvOffloadGb 0`（关掉 16 GiB tier）后，**8k 与 32k 都正常**：
+
+```text
+8k : decode 153.3 tok/s, 3.56 tok/step, 23.2 ms
+32k: decode 139.0 tok/s, 3.20 tok/step, 23.0 ms
+```
+
+机制：
+
+- `shared_offload_region.py` 用一个 **文件映射** `D:\vllm-offload\*.mmap`（17.16 GB）作 CPU tier；
+- 它尝试 `cudaHostRegister` 这段 mmap：**87.9 GiB 时失败（code=2）→ 保持 pageable → 一切正常**；
+- 内存加到 112 GiB 后单次注册上限变大，**17.16 GB 注册成功** → `is_pinned=True`
+  → 后续 KV 块在 GPU 与这段文件映射之间直接拷贝时触发 `illegal memory access`；
+- 崩溃栈落在 PLE SSD 的 `_ids_ready.synchronize()` 只是**异步错误的报告点**，不是出错位置。
+
+这也解释了为什么主机表臂反而没事：47.68 GiB 表先把内存占住，17.16 GB 注册失败 → 保持 pageable。
+
+**临时规避**：`-KvOffloadGb 0`（已验证）。
+**建议修复**：Windows 上不要对文件映射做 `cudaHostRegister`（或注册失败时才走零拷贝），
+`shared_offload_region.py` 里加平台判断即可；否则内存越大越容易触发。
+
+**修复与验证（22:45）**：`pin_mmap_region()` 在 Windows 上默认跳过对 mmap 文件的
+`cudaHostRegister`（`VLLM_KV_OFFLOAD_PIN_MMAP=1` 可强制打开），日志：
+`Skipping mmap host registration on Windows (the region stays pageable...)`。
+修复后开着 tier 的 SSD 臂：8k 132.8 tok/s / 23.5 ms、32k 151.9 / 22.8 ms、
+100k 155.3 / 22.3 ms，health 全程 200。

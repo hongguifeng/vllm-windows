@@ -172,7 +172,7 @@ if ($MaxNumPartialPrefills -gt 0) {
 if ($BlockSize -gt 0) { $args += @('-BlockSize', "$BlockSize") }
 if ($PrefixMatchUnit -gt 0) { $args += @('-PrefixMatchUnit', "$PrefixMatchUnit") }
 if (-not $PleHostRam) { $args += '-PleSsd' }
-if ($KvOffloadGb -gt 0) {
+if ($PSBoundParameters.ContainsKey('KvOffloadGb') -or $KvOffloadDir) {
     $args += @('-KvOffloadGb', "$KvOffloadGb")
     if ($KvOffloadDir) { $args += @('-KvOffloadDir', $KvOffloadDir) }
 }
