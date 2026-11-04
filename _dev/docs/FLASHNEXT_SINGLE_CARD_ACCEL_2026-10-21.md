@@ -265,8 +265,10 @@ tier 落在 `D:\vllm-offload\vllm_offload_<engine_id>.mmap`（`VLLM_OFFLOAD_REGI
 （`cudaHostRegister` code=2），访问过的页只进可回收的文件缓存。KV 池仍是 415,306 token。
 
 两个启动入口的默认值已对齐：`start_qwen38_flash_next.ps1` 与内层
-`_dev/bin/_flashnext_struct_serve.ps1` 的 `-KvOffloadGb` 都是 **16**，所以直接调内层脚本
-（例如 `_serve_bg.ps1` 的默认 `-ServeScript`）也会带 tier；`-KvOffloadGb 0` 关掉。
+`_dev/bin/_flashnext_struct_serve.ps1` 的 `-KvOffloadGb` 现在都是 **0（tier 关）**，
+所以直接调内层脚本（例如 `_serve_bg.ps1` 的默认 `-ServeScript`）也不会带 tier；
+`-KvOffloadGb 16` 打开（实测 pageable 下 prefill 慢 7%~17%，见
+`RECIPE_3BPW_1CARD_VS_WINDOWS_2026-10-28.md` §12.10）。
 
 ## 8. 原始日志索引
 

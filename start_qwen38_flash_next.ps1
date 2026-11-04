@@ -41,11 +41,13 @@ param(
     [int]$BlockSize = 1680,
     [int]$PrefixMatchUnit = 16,
     # Host-RAM KV tier (GiB) for contexts evicted from the card, and where its
-    # backing file lives on Windows. 16 GiB measured working end to end: blocks
-    # evicted to it come back on a prefix hit (11,600 of 11,612 cached tokens,
-    # identical greedy output), a reload instead of a re-prefill. It buys reuse,
-    # not concurrency. -KvOffloadGb 0 leaves the tier off.
-    [int]$KvOffloadGb = 16,
+    # backing file lives on Windows. Off by default: the tier is pageable on
+    # Windows, which measures 7% (30k) to 17% (7k) slower prefill, and it writes
+    # its full size to disk at startup. -KvOffloadGb 16 turns it on; 16 GiB was
+    # measured working end to end (blocks evicted to it come back on a prefix
+    # hit, 11,600 of 11,612 cached tokens, identical greedy output). It buys
+    # reuse, not concurrency.
+    [int]$KvOffloadGb = 0,
     # Empty (default) means <base>\<Port>: every instance gets its own tier
     # directory, so two services on one host (e.g. production on 9393 and an
     # experiment on 9402) can both run KV offload without sharing a region file
@@ -191,7 +193,13 @@ if (-not $PleHostRam -and -not $PleRamCache) { $args += '-PleSsd' }
 if ($PleRamCache) { $args += @('-PleRamCache', '-PleRamSection', $PleSharedName) }
 if ($PSBoundParameters.ContainsKey('KvOffloadGb') -or $KvOffloadDir) {
     $args += @('-KvOffloadGb', "$KvOffloadGb")
-    if ($KvOffloadDir) { $args += @('-KvOffloadDir', $KvOffloadDir) }
+    if ($KvOffloadDir) {
+        if ($KvOffloadGb -le 0) {
+            Write-Warning "-KvOffloadDir is ignored while the KV tier is off (pass -KvOffloadGb <GiB> to enable it)."
+        } else {
+            $args += @('-KvOffloadDir', $KvOffloadDir)
+        }
+    }
 }
 if (-not $NoGraphs) { $args += '-Graphs' }
 if ($NoAllocHeal) { $args += '-NoAllocHeal' }

@@ -87,7 +87,7 @@ n-gram 表「INC 也能加载 + 多服务共享一份」（`PLE_SHARED_DIR`）�
 | 并发上限 | 4 | 48 | 配置 + RecoverSSM |
 | block / prefix unit | 1680 / 16（本机实测 c4 +10.6 %） | 912 / 64 | 配置，方向相反，不能盲抄 |
 | KV 池 | ~42 万 token（262k ctx） | 292,784 token | 配方把余量让给了 48 并发 |
-| 主机 KV tier | 16 GiB（磁盘文件） | 默认关 | 配置 |
+| 主机 KV tier | 默认关（`-KvOffloadGb 16` 才开，磁盘文件） | 默认关 | 配置 |
 | 硬件 | 74 SM CMP ×2 + 3090，5700X，87.9 GiB RAM，x8 | 1 卡，2016 Broadwell，204 GiB，x16 | 它的 CPU 更差、内存更宽 |
 
 ## 3. 同协议实测（本节是校准，不是调优）

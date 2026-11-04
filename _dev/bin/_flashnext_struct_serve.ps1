@@ -68,9 +68,9 @@ param(
     # reload is about a second against re-prefilling at ~3.3k tok/s), not for
     # concurrency: admission is still bounded by the GPU block pool. On Windows
     # it is a real file under -KvOffloadDir, so it costs disk, not committed
-    # memory. Same default as start_qwen38_flash_next.ps1; -KvOffloadGb 0 turns
-    # it off.
-    [int]$KvOffloadGb = 16,
+    # memory, and it stays pageable, which measures 7%-17% slower prefill. Off by
+    # default; -KvOffloadGb 16 turns it on.
+    [int]$KvOffloadGb = 0,
     # Empty (default) derives <base>\<Port>, so two instances on one host each
     # own their region file and their disk cache instead of sharing one
     # directory: the tier's startup sweep only touches its own directory, and a
