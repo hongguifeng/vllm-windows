@@ -14,6 +14,8 @@ import torch
 CASE = sys.argv[1]
 NBYTES = int(sys.argv[2]) << 20 if len(sys.argv) > 2 else 64 << 20
 ROUNDS = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+PTR = sys.argv[4] if len(sys.argv) > 4 else "device"
+DO_PIN = not (len(sys.argv) > 5 and sys.argv[5] == "nopin")
 PATTERN = 0xA5
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -89,28 +91,45 @@ if not addr:
 
 print(f"[{CASE}] host address 0x{addr:x}")
 
-rc = cudart.cudaHostRegister(ctypes.c_void_p(addr), NBYTES, 0)
-print(f"[{CASE}] cudaHostRegister -> {rc} ({cudart.cudaGetErrorString(rc).decode()})")
-if rc != 0:
-    raise SystemExit(0)
-
+rc = 0
 device_ptr = ctypes.c_void_p()
-rc = cudart.cudaHostGetDevicePointer(ctypes.byref(device_ptr), ctypes.c_void_p(addr), 0)
-print(f"[{CASE}] cudaHostGetDevicePointer -> {rc} ({cudart.cudaGetErrorString(rc).decode()}) "
-      f"0x{device_ptr.value or 0:x}")
+if DO_PIN:
+    rc = cudart.cudaHostRegister(ctypes.c_void_p(addr), NBYTES, 0)
+    print(f"[{CASE}] cudaHostRegister -> {rc} ({cudart.cudaGetErrorString(rc).decode()})")
+else:
+    print(f"[{CASE}] registration skipped (control)")
+if rc == 0:
+    rc = cudart.cudaHostGetDevicePointer(ctypes.byref(device_ptr), ctypes.c_void_p(addr), 0)
+    print(f"[{CASE}] cudaHostGetDevicePointer -> {rc} "
+          f"({cudart.cudaGetErrorString(rc).decode()}) 0x{device_ptr.value or 0:x}")
+
+# swap_blocks_batch hands the raw host pointer to the copy API, so test that too.
+target = addr if PTR == "host" else device_ptr.value
+print(f"[{CASE}] copying through {'host VA' if PTR == 'host' else 'device ptr'} "
+      f"0x{target:x}")
 
 source = torch.full((NBYTES,), PATTERN, dtype=torch.uint8, device="cuda")
 raw = (ctypes.c_ubyte * NBYTES).from_address(addr)
+SLICE = min(int(sys.argv[6]) << 20, NBYTES) if len(sys.argv) > 6 else NBYTES
 for round_index in range(ROUNDS):
-    rc = cudart.cudaMemcpy(ctypes.c_void_p(device_ptr.value), ctypes.c_void_p(source.data_ptr()),
-                           NBYTES, 4)  # cudaMemcpyDeviceToDevice
-    print(f"[{CASE}] round {round_index} cudaMemcpy D2D -> {rc} "
-          f"({cudart.cudaGetErrorString(rc).decode()})")
-    rc = cudart.cudaDeviceSynchronize()
-    ok = raw[0] == PATTERN and raw[NBYTES - 1] == PATTERN
-    print(f"[{CASE}] round {round_index} sync -> {rc} "
-          f"({cudart.cudaGetErrorString(rc).decode()}), bytes correct: {ok}")
+    offset = 0
+    while offset < NBYTES:
+        rc = cudart.cudaMemcpy(ctypes.c_void_p(target + offset),
+                               ctypes.c_void_p(source.data_ptr() + offset),
+                               SLICE, 4)  # cudaMemcpyDeviceToDevice
+        if rc != 0:
+            print(f"[{CASE}/{PTR}] slice at {offset >> 20} MiB -> {rc} "
+                  f"({cudart.cudaGetErrorString(rc).decode()})")
+            break
+        offset += SLICE
+    ok = rc == 0 and raw[0] == PATTERN and raw[NBYTES - 1] == PATTERN
+    rc_sync = cudart.cudaDeviceSynchronize()
+    print(f"[{CASE}/{PTR}] round {round_index}: {offset >> 20} MiB copied, "
+          f"slice rc {rc} ({cudart.cudaGetErrorString(rc).decode()}), "
+          f"sync {rc_sync} ({cudart.cudaGetErrorString(rc_sync).decode()}), "
+          f"bytes correct: {ok}")
+    rc = rc or rc_sync
     if rc != 0 or not ok:
         break
 
-print(f"[{CASE}] RESULT: {'OK' if ok and rc == 0 else 'FAILED'}")
+print(f"[{CASE}/{PTR}] RESULT: {'OK' if ok and rc == 0 else 'FAILED'}")

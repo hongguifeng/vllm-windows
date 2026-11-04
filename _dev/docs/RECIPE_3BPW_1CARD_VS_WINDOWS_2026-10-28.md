@@ -902,6 +902,21 @@ Initialized PLE ... quantization_method=Qwen4ExpPLEFp8EmbeddingMethod, pinned=Tr
 GPU 第一次访问就 IMA。要证实需要做一次"47 GiB + 17 GiB 同进程"的实验（要停一个服务腾内存）。
 在此之前，Windows 上保持 pageable 是**经验上安全**的选择，不是已知原理上的必须。
 
+**决定性实验（2026-11-05 03:10，两组服务全停、机器空载）**：上段那个"可 pin 预算"解释**被推翻**。
+`_pin_budget_probe.py` 按生产顺序跑：
+
+| 实验 | 结果 |
+|---|---|
+| 空闲机上注册 16 GiB 文件映射，然后 3×16 GiB DMA 往返 | 注册 6.3 s 成功，**48 GiB 拷贝全部正确** |
+| 先 pin 47.68 GiB pagefile 段（11.2 s，成功），再注册 16 GiB 文件映射 | **干净失败 `code=2 (out of memory)`**，不是"假成功" |
+| 同样的 16 GiB，ptr 用宿主 VA 还是 `cudaHostGetDevicePointer` 的地址 | 无差别 |
+| 宿主内存是 pagefile 段还是 D: 文件映射 | 无差别 |
+
+所以：**"注册返回成功但映射不可靠"这个说法复现不出来**。生产上那次 IMA 的真实原因仍未确定
+（栈落在 PLE SSD 的 `_ids_ready.synchronize()` 只是异步报告点，未必和 tier 有关）。
+两条仍然成立的事实：可 pin 预算是真的、且失败时报 `code=2`；保持 pageable 在本机是稳定的。
+Windows 上跳过注册因此只是**经验选择**，理由从"会崩"降级为"曾经崩过、原因不明、pageable 一直稳"。
+
 ### 12.8 SSD 修复后的重新对照（2026-11-04 23:00）
 
 两条路径都可用后，同机串行重测（SSD 带 16 GiB tier、win 修复；主机表 47.68 GiB FP8）：
