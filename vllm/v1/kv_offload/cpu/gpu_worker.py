@@ -203,11 +203,13 @@ MAX_HOST_REGISTER_CHUNK_BYTES = 64 * 1024**3
 def pin_mmap_region(region: SharedOffloadRegion) -> None:
     """Register row-aligned chunks, rolling back on failure."""
     if sys.platform == "win32" and os.environ.get("VLLM_KV_OFFLOAD_PIN_MMAP") != "1":
-        # cudaHostRegister on a file-backed mapping returns success on Windows
-        # but the resulting GPU mapping faults (illegal memory access) on the
-        # first KV block copied through it, and a larger host than 96 GB is
-        # enough to make the 17 GiB registration succeed. Keep it pageable;
-        # set VLLM_KV_OFFLOAD_PIN_MMAP=1 to try the pinned path anyway.
+        # Registering this 17 GiB region faults on Windows hosts with enough RAM
+        # for the registration to succeed (illegal memory access during a
+        # long-context run), while leaving it pageable is stable. An isolated
+        # register + DMA probe over a file mapping does not reproduce it, so the
+        # cause is unproven; a plausible one is the pinnable-page budget, since
+        # the region is only registered after a large table is already pinned.
+        # Keep it pageable; VLLM_KV_OFFLOAD_PIN_MMAP=1 forces the pinned path.
         logger.info(
             "Skipping mmap host registration on Windows (the region stays "
             "pageable; see VLLM_KV_OFFLOAD_PIN_MMAP)"

@@ -880,6 +880,28 @@ Initialized PLE ... quantization_method=Qwen4ExpPLEFp8EmbeddingMethod, pinned=Tr
 修复后开着 tier 的 SSD 臂：8k 132.8 tok/s / 23.5 ms、32k 151.9 / 22.8 ms、
 100k 155.3 / 22.3 ms，health 全程 200。
 
+**2026-11-05 更正（重要）**：上面"file mapping 注册成功但 GPU 映射不可靠"只是当时的**推断**，
+不是验证过的结论。隔离实验（`_dev/probe/_hostreg_probe.py`）在 64 MiB 和 4 GiB 上分别测了
+`VirtualAlloc` / pagefile 段 / D: 上的 file mapping 三种宿主内存：
+
+| 宿主内存 | `cudaHostRegister` | `cudaHostGetDevicePointer` | 8 轮 DMA 往返 |
+|---|---|---|---|
+| `torch` pinned（对照） | 1（invalid argument，本来就锁过） | — | — |
+| `VirtualAlloc` 普通内存 | 0 | 0x304200000（**≠ 宿主 VA**） | 全部正确 |
+| pagefile 段 | 0 | 0x304200000 | 全部正确 |
+| D: 上 file mapping | 0 | 0x304200000 | 全部正确 |
+
+所以"file mapping 本身不能注册"是错的，**至少 4 GiB 以内、单进程、没有其他 pin 的情况下完全正常**。
+真正确定的差异只有一条：这台机器 `cudaHostGetDevicePointer` 返回的地址**不等于**宿主 VA
+（0x304200000 vs 0x1e5f1ef0000），即 Windows/WDDM 下宿主内存没有统一地址空间，
+任何"宿主指针即可当设备指针用"的代码（如 `swap_blocks_triton` 的零拷贝内核）在这里都不成立
+——不过本模型 `page_size` 远大于 `THRESHOLD_BYTES`(28 KiB)，那条路根本没被选中。
+
+目前最像的解释是**可 pin 页预算**：崩溃只发生在"47.68 GiB 表已经 pin 住、17.16 GB 注册又成功"
+的那一档（合计 65 GiB），而已测的本机预算只有 53~57 GiB；注册返回成功但页没真正锁住，
+GPU 第一次访问就 IMA。要证实需要做一次"47 GiB + 17 GiB 同进程"的实验（要停一个服务腾内存）。
+在此之前，Windows 上保持 pageable 是**经验上安全**的选择，不是已知原理上的必须。
+
 ### 12.8 SSD 修复后的重新对照（2026-11-04 23:00）
 
 两条路径都可用后，同机串行重测（SSD 带 16 GiB tier、win 修复；主机表 47.68 GiB FP8）：
