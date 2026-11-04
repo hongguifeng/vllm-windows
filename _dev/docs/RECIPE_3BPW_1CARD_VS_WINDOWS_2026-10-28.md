@@ -943,3 +943,25 @@ Initialized PLE ... quantization_method=Qwen4ExpPLEFp8EmbeddingMethod, pinned=Tr
 
 `serve.bat` 菜单 [1] 起所有者、[4] 起第二个服务（会先检查 :9393 在线）。
 自检脚本：`_dev/probe/_ple_ram_selftest.py`（跨分片边界逐字节比对 checkpoint）。
+
+### 12.10 KV offload tier 对速度的影响：只拖慢 prefill，不碰 decode（2026-11-05 02:40）
+
+同一个服务（:9394、GPU2、共享表、host ids 开），只改 `-KvOffloadGb`，各跑 3 次取中位：
+
+| 项 | tier ON（16 GiB） | tier OFF | 差 |
+|---|---:|---:|---:|
+| prefill 6.9k TTFT | 1620 ms | **1337 ms** | **−17%** |
+| prefill 29.7k TTFT | 6300 ms | **5880 ms** | **−7%** |
+| decode 192 tokens 平均 ITL | 19.75 ms | 19.74 ms | **0** |
+| 空闲物理内存 | 20.2 GiB | **35.8 GiB** | +15.6 GiB |
+| 启动写盘 | 16 GiB | 0 | — |
+
+机制：tier 是 KV 的**写通二级缓存**，新算出的每个 block 都要 GPU→文件拷一份
+（实测约 33 KB/token，`GPU_to_CPU` 累计 1.28 GB）。prefill 一次算几百个 block，
+这些拷贝都压在关键路径上；Windows 上该 region 是 **pageable** 的
+（§12.7 为躲 IMA 关掉了 `cudaHostRegister`），D2H 变成 CPU 中转，所以慢。
+decode 每 1680 token（`block_size`）才产生一个 block，每步几乎不拷，故 ITL 不变。
+`CPU_to_GPU` 回读只在 GPU 淘汰后 prefix 命中时发生，本组实测为 0。
+
+取舍：tier 买的是"GPU 淘汰后仍能复用前缀"（多轮 agent、固定长 system prompt）；
+代价是 prefill 慢 7~17%、16 GiB 内存、16 GiB 写盘。默认建议第二个服务关掉。
