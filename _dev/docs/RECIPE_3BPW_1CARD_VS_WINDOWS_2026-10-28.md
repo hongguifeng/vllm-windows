@@ -887,3 +887,67 @@ Initialized PLE ... quantization_method=Qwen4ExpPLEFp8EmbeddingMethod, pinned=Tr
 `Skipping mmap host registration on Windows (the region stays pageable...)`。
 修复后开着 tier 的 SSD 臂：8k 132.8 tok/s / 23.5 ms、32k 151.9 / 22.8 ms、
 100k 155.3 / 22.3 ms，health 全程 200。
+
+### 12.8 SSD 修复后的重新对照（2026-11-04 23:00）
+
+两条路径都可用后，同机串行重测（SSD 带 16 GiB tier、win 修复；主机表 47.68 GiB FP8）：
+
+| 项 | SSD（修复后） | 主机 FP8 表 | 差 |
+|---|---:|---:|---:|
+| c1 结构化 / 代码 / 散文 | 169.2 / 242.8 / 119.3 | **208.1 / 265.7 / 144.7** | **+23% / +9% / +21%** |
+| 32k prefill TTFT | 8.1 s | **7.5 s** | −7% |
+| 32k decode 步时（tok/步 3.41 相同） | 22.9 ms | **20.0 ms** | **−13%** |
+| 100k decode 步时 | 22.7 ms | **19.8 ms** | **−13%** |
+| 100k tok/步 | 4.00 | 3.56 | 接受率差异，吞吐接近 |
+
+结论：主机表在短上下文 +9~23%、长上下文步时 −13%，与之前（§12.3）方向一致，
+且这次是两条路径都健康、同机串行、接受率可控的对照。
+
+### 12.9 一张表同时服务两张卡：共享 section + 行内存缓存（2026-11-05 02:00）
+
+目标：内存 112 GiB，一份 FP8 表 47.68 GiB 已常驻，还想让 GPU2 也跑一个服务，
+但不想再占 47.68 GiB。**"两个进程各自 pin 同一 section"行不通**：
+
+| 尝试 | 结果 |
+|---|---|
+| 进程 A `-PleShared`（pin 47.68 GiB） | 成功 |
+| 进程 B `-PleShared`（映射同一 section 后再 pin） | `cudaHostRegister failed at 9.00 GiB of 47.68 GiB` |
+
+原因：Windows 上可 pin 的页数是**全局预算**（实测 53~57 GiB），A 占满后 B 只剩 9 GiB，
+与 section 是否共享无关。
+
+改成"进程 B 不 pin，从映射里按行 memcpy"后跑通：
+
+| 项 | 值 |
+|---|---|
+| 进程 A (:9393, GPU1) | `-PleHostRam -PleShared`，pin 47.68 GiB |
+| 进程 B (:9394, GPU2) | `-PleRamCache`，只映射 section（只读），不占 pin 预算 |
+| 物理内存 | 全机只剩 **一份** 47.68 GiB 表；两服务同时在线时空闲内存 6.2 GiB |
+| 7k prompt TTFT | A 1861 ms / B **1832 ms** |
+| decode 平均 ITL | A 22.02 ms / B **20.55 ms** |
+| 输出 | 两服务都正确连贯（同端口连跑 3 次本就不同，属解码非确定性，不是表的问题） |
+
+实现（`vllm/models/qwen4_exp/nvidia/ple_ssd.py`）：
+
+1. **dtype 泛化**：`row_bytes = dim * dtype.itemsize`，闸门改为与
+   `ple_embedding_dtype` 对应的 safetensors 名字比对，不再写死 BF16。
+2. **权重迭代器支持混合文件**：FP8 的 `weight_scale` 与 `shard_0` 同文件，
+   旧逻辑因此把整份 400 MB 分片当普通权重加载；现在按 tensor 拆分——
+   shard 出 meta 占位，其它 tensor 按字节区间就地读取。
+3. **`PLESSDRamTable`**：`OpenFileMappingW` + `MapViewOfFile(FILE_MAP_READ)` 映射
+   owner 建好的 section，`np.take` 按行 gather，不做 pin、不做 CUDA 注册。
+4. **反量化不需要新 kernel**：`ple_layer.py:416` 的 `_dequantize_embeddings`
+   会按 embedding method 对查表结果统一反量化（FP8 即 `.to(bf16) * weight_scale`），
+   SSD/RAM 路径返回 storage dtype 即可。
+
+启动方式：
+
+```powershell
+# 所有者（GPU1）
+.\start_qwen38_flash_next.ps1 -Port 9393 -Gpu 1 -Model D:\models\Qwen3.8-Flash-Next-3bpw-fp8ple -PleHostRam -PleShared
+# 第二个服务（GPU2，复用同一份内存表）
+.\start_qwen38_flash_next.ps1 -Port 9394 -Gpu 2 -Model D:\models\Qwen3.8-Flash-Next-3bpw-fp8ple -PleRamCache
+```
+
+`serve.bat` 菜单 [1] 起所有者、[4] 起第二个服务（会先检查 :9393 在线）。
+自检脚本：`_dev/probe/_ple_ram_selftest.py`（跨分片边界逐字节比对 checkpoint）。

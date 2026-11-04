@@ -5,6 +5,7 @@
 import ctypes
 import os
 import sys
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from typing import ClassVar
@@ -58,6 +59,115 @@ logger = init_logger(__name__)
 # registered in chunks keeps the device view contiguous, so the table can be
 # larger than the per-allocation cap; VLLM_PLE_PIN_CHUNK_MB selects the chunk.
 _PINNED_REGIONS: list[tuple[int, torch.Tensor]] = []
+_SHARED_SECTIONS: list[tuple[int, int, torch.Tensor]] = []
+
+
+def _register_pinned_chunks(ptr: int, nbytes: int, chunk_mb: int) -> None:
+    """Register a host range with CUDA in chunks, rolling back on failure."""
+    rt = torch.cuda.cudart()
+    chunk = chunk_mb << 20
+    registered = 0
+    try:
+        while registered < nbytes:
+            n = min(chunk, nbytes - registered)
+            # A cold page cache can make one registration fail even though the
+            # budget is there; the OS trims standby between attempts.
+            for _ in range(5):
+                rc = rt.cudaHostRegister(ptr + registered, n, 0)
+                if rc == 0:
+                    break
+                time.sleep(0.5)
+            if rc != 0:
+                raise RuntimeError(
+                    f"cudaHostRegister failed at {registered / 2 ** 30:.2f} GiB of "
+                    f"{nbytes / 2 ** 30:.2f} GiB (rc={rc}); lower "
+                    "VLLM_PLE_PIN_CHUNK_MB or free host memory"
+                )
+            registered += n
+    except Exception:
+        for off in range(0, registered, chunk):
+            rt.cudaHostUnregister(ptr + off)
+        raise
+
+
+def _map_shared_section(nbytes: int, name: str) -> tuple[int, int]:
+    """Map, or create, a named pagefile-backed section of nbytes."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileMappingW.restype = ctypes.c_void_p
+    k32.CreateFileMappingW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_wchar_p,
+    ]
+    k32.OpenFileMappingW.restype = ctypes.c_void_p
+    k32.OpenFileMappingW.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_wchar_p]
+    k32.MapViewOfFile.restype = ctypes.c_void_p
+    k32.MapViewOfFile.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_size_t,
+    ]
+    page_readwrite = 0x04
+    sec_commit = 0x08000000
+    file_map_all_access = 0xF001F
+    handle = int(k32.OpenFileMappingW(file_map_all_access, False, name) or 0)
+    if not handle:
+        handle = int(
+            k32.CreateFileMappingW(
+                None,
+                None,
+                page_readwrite | sec_commit,
+                nbytes >> 32,
+                nbytes & 0xFFFFFFFF,
+                name,
+            )
+            or 0
+        )
+    if not handle:
+        raise RuntimeError(
+            f"could not create PLE shared section {name!r}: {ctypes.get_last_error()}"
+        )
+    ptr = int(k32.MapViewOfFile(handle, file_map_all_access, 0, 0, 0) or 0)
+    if not ptr:
+        raise RuntimeError(f"MapViewOfFile({name!r}) failed: {ctypes.get_last_error()}")
+    return handle, ptr
+
+
+def _pin_shared_section(
+    num_embeddings: int, embedding_dim: int, dtype: torch.dtype, name: str
+) -> torch.Tensor:
+    """Attach the PLE table to a section that other services can share."""
+    chunk_mb = int(os.environ.get("VLLM_PLE_PIN_CHUNK_MB", "1024")) or 1024
+    itemsize = torch.empty(0, dtype=dtype).element_size()
+    nbytes = num_embeddings * embedding_dim * itemsize
+    handle, ptr = _map_shared_section(nbytes, name)
+    try:
+        _register_pinned_chunks(ptr, nbytes, chunk_mb)
+    except Exception:
+        ctypes.WinDLL("kernel32", use_last_error=True).UnmapViewOfFile(
+            ctypes.c_void_p(ptr)
+        )
+        raise
+    buf = (ctypes.c_uint8 * nbytes).from_address(ptr)
+    tensor = torch.frombuffer(buf, dtype=torch.uint8).view(dtype)
+    tensor = tensor.view(num_embeddings, embedding_dim)
+    _SHARED_SECTIONS.append((handle, ptr, tensor))
+    logger.info(
+        "PLE shared %s at %#x: %d x %d %s = %.2f GiB, %d MiB registrations",
+        name,
+        ptr,
+        num_embeddings,
+        embedding_dim,
+        dtype,
+        nbytes / 2 ** 30,
+        chunk_mb,
+    )
+    return tensor
 
 
 def _pin_host_region(
@@ -70,6 +180,8 @@ def _pin_host_region(
         )
     if sys.platform != "win32":
         raise RuntimeError("chunked pinned allocation is only implemented on Windows")
+    itemsize = torch.empty(0, dtype=dtype).element_size()
+    nbytes = num_embeddings * embedding_dim * itemsize
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.VirtualAlloc.restype = ctypes.c_void_p
     k32.VirtualAlloc.argtypes = [
@@ -78,34 +190,12 @@ def _pin_host_region(
         ctypes.c_uint32,
         ctypes.c_uint32,
     ]
-    itemsize = torch.empty(0, dtype=dtype).element_size()
-    nbytes = num_embeddings * embedding_dim * itemsize
     ptr = int(k32.VirtualAlloc(None, nbytes, 0x3000, 0x04))
     if not ptr:
         raise RuntimeError(f"VirtualAlloc({nbytes}) failed: {ctypes.get_last_error()}")
-    rt = torch.cuda.cudart()
-    chunk = chunk_mb << 20
-    registered = 0
     try:
-        while registered < nbytes:
-            n = min(chunk, nbytes - registered)
-            # A cold page cache can make one registration fail even though the
-            # budget is there; the OS trims standby between attempts.
-            for attempt in range(5):
-                rc = rt.cudaHostRegister(ptr + registered, n, 0)
-                if rc == 0:
-                    break
-                time.sleep(0.5)
-            if rc != 0:
-                raise RuntimeError(
-                    f"cudaHostRegister failed at {registered / 2**30:.2f} GiB of "
-                    f"{nbytes / 2**30:.2f} GiB (rc={rc}); lower "
-                    "VLLM_PLE_PIN_CHUNK_MB or free host memory"
-                )
-            registered += n
+        _register_pinned_chunks(ptr, nbytes, chunk_mb)
     except Exception:
-        for off in range(0, registered, chunk):
-            rt.cudaHostUnregister(ptr + off)
         k32.VirtualFree(ctypes.c_void_p(ptr), 0, 0x8000)
         raise
     buf = (ctypes.c_uint8 * nbytes).from_address(ptr)
@@ -117,7 +207,7 @@ def _pin_host_region(
         num_embeddings,
         embedding_dim,
         dtype,
-        nbytes / 2**30,
+        nbytes / 2 ** 30,
         chunk_mb,
     )
     return tensor
@@ -539,6 +629,9 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
         dtype: torch.dtype,
     ) -> torch.Tensor:
         """Allocate the complete PLE weight directly in pinned CPU memory."""
+        shared = os.environ.get("VLLM_PLE_SHARED_SECTION", "").strip()
+        if shared:
+            return _pin_shared_section(num_embeddings, embedding_dim, dtype, shared)
         return _pin_host_region(num_embeddings, embedding_dim, dtype)
 
     def _lookup(
@@ -589,7 +682,8 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
         active_output = self._prefetch_buffer[: gathered_ids.shape[0]]
         prefetch_stream = self._prefetch_stream
         prefetch_stream.wait_stream(torch.cuda.current_stream())
-        gathered_ids.record_stream(prefetch_stream)
+        if gathered_ids.device.type == "cuda":
+            gathered_ids.record_stream(prefetch_stream)
         with torch.cuda.stream(prefetch_stream):
             self._lookup(gathered_ids, output=active_output)
 

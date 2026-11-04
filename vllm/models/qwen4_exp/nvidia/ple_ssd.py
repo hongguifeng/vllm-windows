@@ -24,7 +24,7 @@ from vllm.compilation.breakable_cudagraph import (
     BreakableCUDAGraphCapture,
     eager_break_during_capture,
 )
-from vllm.config import get_current_vllm_config
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.logger import init_logger
 
 from .ngram_embedding import Qwen4ExpNGramEmbedding, Qwen4ExpPLEEmbedding
@@ -86,12 +86,134 @@ def _pread(fd: int, count: int, offset: int) -> bytes:
     return os.read(fd, count)
 
 
+# PLE storage formats the reader can stream without a dtype conversion: a row
+# leaves the checkpoint in the dtype the layer expects and is dequantized once,
+# after the lookup, by the embedding method.
+_STORAGE_DTYPES = {
+    torch.bfloat16: "BF16",
+    torch.float16: "F16",
+    torch.float32: "F32",
+    torch.float8_e4m3fn: "F8_E4M3",
+    torch.float8_e5m2: "F8_E5M2",
+}
+
+_INLINE_NUMPY_DTYPES = {
+    "F32": np.float32,
+    "F16": np.float16,
+    "I64": np.int64,
+    "I32": np.int32,
+    "I16": np.int16,
+    "I8": np.int8,
+    "U8": np.uint8,
+    "BOOL": np.bool_,
+}
+
+_INLINE_TORCH_DTYPES = {
+    "BF16": torch.bfloat16,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+}
+
+_STORAGE_BY_NAME = {name: dtype for dtype, name in _STORAGE_DTYPES.items()}
+
+
+def _safetensors_dtype(dtype: torch.dtype) -> str:
+    """Name a torch storage dtype the way a safetensors header does."""
+    name = _STORAGE_DTYPES.get(dtype)
+    if name is None:
+        raise ValueError(f"Unsupported PLE storage dtype: {dtype}")
+    return name
+
+
+def _ple_storage_dtype() -> torch.dtype | None:
+    """Return the checkpoint's PLE storage dtype, or None without a config."""
+    config = get_current_vllm_config_or_none()
+    name = None
+    if config is not None:
+        for holder in (
+            getattr(config.model_config, "hf_text_config", None),
+            getattr(config.model_config, "hf_config", None),
+        ):
+            name = getattr(holder, "ple_embedding_dtype", None)
+            if name:
+                break
+    if not name:
+        return None
+    dtype = getattr(torch, str(name), None)
+    if not isinstance(dtype, torch.dtype):
+        raise ValueError(f"Unknown PLE embedding dtype: {name}")
+    return dtype
+
+
+def _read_inline_tensor(path: str, header_len: int, info: dict) -> torch.Tensor:
+    """Materialize one checkpoint tensor that shares a file with PLE shards."""
+    begin, end = info["data_offsets"]
+    with open(path, "rb") as f:
+        f.seek(8 + header_len + begin)
+        raw = f.read(end - begin)
+    shape = info["shape"]
+    torch_dtype = _INLINE_TORCH_DTYPES.get(info["dtype"])
+    if torch_dtype is not None:
+        flat = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+        return flat.view(torch_dtype).reshape(shape).clone()
+    array = np.frombuffer(raw, dtype=_INLINE_NUMPY_DTYPES[info["dtype"]])
+    return torch.from_numpy(array.reshape(shape).copy())
+
+
+def _is_inline_readable(info: dict) -> bool:
+    return info["dtype"] in _INLINE_NUMPY_DTYPES or info["dtype"] in _INLINE_TORCH_DTYPES
+
+
+# Map an existing pagefile-backed section read-only: the pages stay pageable and
+# cost this process no CUDA pin budget, which a second engine cannot afford.
+_FILE_MAP_READ = 0x0004
+
+
+def _open_named_section(name: str, nbytes: int) -> tuple[int, int]:
+    """Map a named section created by another process."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenFileMappingW.restype = ctypes.c_void_p
+    k32.OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, ctypes.c_wchar_p]
+    k32.MapViewOfFile.restype = ctypes.c_void_p
+    k32.MapViewOfFile.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_size_t,
+    ]
+    handle = k32.OpenFileMappingW(_FILE_MAP_READ, False, name)
+    if not handle:
+        raise OSError(
+            ctypes.get_last_error(),
+            f"OpenFileMappingW failed for '{name}'; start the owner service first",
+        )
+    address = k32.MapViewOfFile(handle, _FILE_MAP_READ, 0, 0, nbytes)
+    if not address:
+        error = ctypes.get_last_error()
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle(ctypes.c_void_p(handle))
+        raise OSError(
+            error, f"MapViewOfFile failed for '{name}' ({nbytes} bytes requested)"
+        )
+    return handle, address
+
+
 def ple_ssd_weights_iterator(files, use_tqdm, strategy, local_expert_ids=None):
-    """Avoid mmap's commit charge for checkpoint files containing only PLE."""
+    """Yield PLE shards as meta tensors so no shard is ever read during load.
+
+    A shard file may also carry the FP8 scale, so a file is split tensor by
+    tensor: shards become meta placeholders and everything else is read inline.
+    """
     from vllm.model_executor.model_loader.weight_utils import (
         safetensors_weights_iterator,
     )
 
+    storage = _ple_storage_dtype()
+    expected = _safetensors_dtype(storage) if storage is not None else None
     regular_files = []
     for path in files:
         with open(path, "rb") as f:
@@ -100,18 +222,32 @@ def ple_ssd_weights_iterator(files, use_tqdm, strategy, local_expert_ids=None):
                 raise ValueError(f"Invalid safetensors header: {path}")
             header = json.loads(f.read(header_len))
         tensors = {k: v for k, v in header.items() if k != "__metadata__"}
-        if tensors and all(".ngram_embedding.shard_" in k for k in tensors):
-            for name, info in tensors.items():
-                if info["dtype"] != "BF16":
-                    raise ValueError("PLE SSD requires BF16 checkpoint tensors")
-                yield (
-                    name,
-                    torch.empty(info["shape"], dtype=torch.bfloat16, device="meta"),
-                )
-        else:
-            if any(".ngram_embedding.shard_" in k for k in tensors):
-                raise ValueError("PLE SSD requires PLE tensors in dedicated shards")
+        shard_keys = [k for k in tensors if ".ngram_embedding.shard_" in k]
+        if not shard_keys:
             regular_files.append(path)
+            continue
+        others = {k: v for k, v in tensors.items() if k not in shard_keys}
+        if not all(_is_inline_readable(info) for info in others.values()):
+            regular_files.append(path)
+            continue
+        for name in shard_keys:
+            info = tensors[name]
+            if expected is None:
+                # No config to name the storage format: take it from the file.
+                storage = _STORAGE_BY_NAME.get(info["dtype"])
+                if storage is None:
+                    raise ValueError(
+                        f"Unsupported PLE storage format {info['dtype']}: {name}"
+                    )
+                expected = info["dtype"]
+            if info["dtype"] != expected:
+                raise ValueError(
+                    f"PLE offload expects {expected} checkpoint shards, got "
+                    f"{info['dtype']}: {name}"
+                )
+            yield (name, torch.empty(info["shape"], dtype=storage, device="meta"))
+        for name, info in others.items():
+            yield (name, _read_inline_tensor(path, header_len, info))
     yield from safetensors_weights_iterator(
         regular_files, use_tqdm, strategy, local_expert_ids
     )
@@ -280,7 +416,7 @@ class PLESSDNativeReader:
 
 
 class PLESSDTable:
-    """Read immutable BF16 rows with bounded concurrent I/O and an LRU cache.
+    """Read immutable PLE rows with bounded concurrent I/O and an LRU cache.
 
     Native AIO or disk workers release the GIL while reading. Neither the
     full table nor whole checkpoint shards are loaded into RAM.
@@ -292,6 +428,7 @@ class PLESSDTable:
         prefix: str,
         rows: int,
         dim: int,
+        dtype: torch.dtype = torch.bfloat16,
         workers: int = 8,
         cache_mb: int = 128,
         native_library: str | None = None,
@@ -302,7 +439,9 @@ class PLESSDTable:
             raise ValueError(
                 "PLE SSD workers must be positive and cache_mb nonnegative"
             )
-        self.row_bytes = dim * 2
+        self.dtype = dtype
+        self.row_bytes = dim * dtype.itemsize
+        expected_dtype = _safetensors_dtype(dtype)
         self.rows = rows
         # Rows outside this rank's ETP range belong to another rank: they are
         # never read from disk and never cached here, only zero-filled for the
@@ -369,8 +508,10 @@ class PLESSDTable:
                 header, data_start = headers[filename]
                 info = header[key]
                 shape = info["shape"]
-                if info["dtype"] != "BF16" or len(shape) != 2 or shape[1] != dim:
-                    raise ValueError(f"PLE SSD requires BF16 [rows, {dim}]: {key}")
+                if info["dtype"] != expected_dtype or len(shape) != 2 or shape[1] != dim:
+                    raise ValueError(
+                        f"PLE offload requires {expected_dtype} [rows, {dim}]: {key}"
+                    )
                 begin, end = info["data_offsets"]
                 fd = self._fds[filename]
                 if end - begin != shape[0] * self.row_bytes:
@@ -519,6 +660,100 @@ class PLESSDTable:
         self._fds.clear()
 
 
+class PLESSDRamTable:
+    """Serve PLE rows from a named shared section instead of the checkpoint.
+
+    The owning process fills the section once; every process that attaches maps
+    the same physical pages, so one copy of the table serves several engines.
+    Rows are gathered with numpy, so nothing here is pinned or registered with
+    CUDA and no per-process pin budget is spent.
+    """
+
+    def __init__(
+        self,
+        model_path: str,
+        prefix: str,
+        rows: int,
+        dim: int,
+        dtype: torch.dtype,
+        section: str,
+    ) -> None:
+        if not _IS_WINDOWS:
+            raise RuntimeError("PLE RAM offload requires Windows named sections")
+        self.dtype = dtype
+        self.row_bytes = dim * dtype.itemsize
+        self.rows = rows
+        self.owner = (0, rows)
+        self.workers = 1
+        self.cache_limit = 0
+        self.cache: OrderedDict[int, bytes] = OrderedDict()
+        self.hits = self.reads = 0
+        self.demanded_lookups = 0
+        self.demanded_hit_rows = 0
+        self.demanded_miss_rows = 0
+        self.demanded_hit_occ = 0
+        self.demanded_miss_occ = 0
+        self.demanded_rows = 0
+        self.demanded_all_hit = 0
+        self.demanded_miss_hist: list[int] = []
+        self.lookahead_lookups = 0
+        self.lookahead_hit_rows = 0
+        self.lookahead_miss_rows = 0
+        self.foreign_occ = 0
+        self._native = None
+        # start_prefetch waits for every checkpoint shard to be registered; the
+        # shard count comes from the index, no shard header or row is read.
+        self._parts = [(0, rows)] * self._count_shards(model_path, prefix)
+        nbytes = rows * self.row_bytes
+        self._handle, self._address = _open_named_section(section, nbytes)
+        buffer = (ctypes.c_uint8 * nbytes).from_address(self._address)
+        self._rows = np.frombuffer(buffer, dtype=np.uint8).reshape(rows, self.row_bytes)
+
+    @staticmethod
+    def _count_shards(model_path: str, prefix: str) -> int:
+        with open(Path(model_path) / "model.safetensors.index.json") as f:
+            weight_map = json.load(f)["weight_map"]
+        suffix = prefix[prefix.index("layers.") :] + ".shard_"
+        return len([k for k in weight_map if suffix in k and k.endswith(".weight")])
+
+    def read(self, ids: np.ndarray, output: np.ndarray, prefetch: bool = True) -> None:
+        flat = ids.reshape(-1)
+        if output.shape != (flat.size, self.row_bytes) or output.dtype != np.uint8:
+            raise ValueError("PLE RAM output must be uint8 [number of IDs, row bytes]")
+        if flat.size and (flat.min() < 0 or flat.max() >= self.rows):
+            raise IndexError("PLE row ID outside the shared table")
+        np.take(self._rows, flat, axis=0, out=output)
+        self._account(int(flat.size), prefetch)
+
+    def _account(self, rows: int, prefetch: bool) -> None:
+        # Every row is resident, so a lookup can never miss.
+        self.hits += rows
+        if prefetch:
+            self.lookahead_lookups += 1
+            self.lookahead_hit_rows += rows
+            return
+        self.demanded_lookups += 1
+        self.demanded_hit_rows += rows
+        self.demanded_hit_occ += rows
+        self.demanded_rows += rows
+        self.demanded_all_hit += 1
+        self.demanded_miss_hist.append(0)
+
+    def close(self) -> None:
+        import ctypes
+
+        self._rows = None
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        if self._address:
+            k32.UnmapViewOfFile(ctypes.c_void_p(self._address))
+            self._address = 0
+        if self._handle:
+            k32.CloseHandle(ctypes.c_void_p(self._handle))
+            self._handle = 0
+
+
 class PLEPromptPrefetcher:
     """Warm a bounded prefix of known prompt rows while CUDA executes chunks."""
 
@@ -585,8 +820,10 @@ class Qwen4ExpPLESSDEmbedding(Qwen4ExpPLEEmbedding):
         if config.parallel_config.data_parallel_size != 1:
             raise ValueError("PLE SSD offload requires data_parallel_size=1")
         super().__init__(*args, **kwargs)
-        if self.weight.dtype != torch.bfloat16:
-            raise ValueError("PLE SSD offload currently requires BF16 embeddings")
+        if self.weight.dtype not in _STORAGE_DTYPES:
+            raise ValueError(
+                f"PLE offload does not support {self.weight.dtype} embeddings"
+            )
         if self.etp_data_parallel_size != 1:
             raise ValueError("PLE SSD offload requires ETP not to span DP")
         # Every vocabulary row has one owner, so a rank streams only the rows in
@@ -595,17 +832,33 @@ class Qwen4ExpPLESSDEmbedding(Qwen4ExpPLEEmbedding):
         self.row_start = self.shard_indices.org_vocab_start_index
         self.row_end = self.shard_indices.org_vocab_end_index
         options = config.additional_config
-        self._table = PLESSDTable(
-            config.model_config.model,
-            kwargs["prefix"],
-            self.org_vocab_size,
-            self.embedding_dim,
-            int(options.get("ple_ssd_workers", 8)),
-            int(options.get("ple_ssd_cache_mb", 128)),
-            options.get("ple_ssd_native_library"),
-            int(options.get("ple_ssd_io_depth", 256)),
-            owner=(self.row_start, self.row_end),
-        )
+        ram_section = os.environ.get("VLLM_PLE_RAM_SECTION", "").strip()
+        if ram_section:
+            # Attach to a table another service already holds in host RAM; the
+            # rows are local memory, so no pin budget and no disk read is spent.
+            self._table = PLESSDRamTable(
+                config.model_config.model,
+                kwargs["prefix"],
+                self.org_vocab_size,
+                self.embedding_dim,
+                self.weight.dtype,
+                ram_section,
+            )
+            self._ram_section = ram_section
+        else:
+            self._ram_section = None
+            self._table = PLESSDTable(
+                config.model_config.model,
+                kwargs["prefix"],
+                self.org_vocab_size,
+                self.embedding_dim,
+                self.weight.dtype,
+                int(options.get("ple_ssd_workers", 8)),
+                int(options.get("ple_ssd_cache_mb", 128)),
+                options.get("ple_ssd_native_library"),
+                int(options.get("ple_ssd_io_depth", 256)),
+                owner=(self.row_start, self.row_end),
+            )
         self.prompt_prefetcher: PLEPromptPrefetcher | None = None
         self._device = torch.device("cuda", torch.cuda.current_device())
         shape = (kwargs["max_total_tokens"], kwargs["num_ngram_heads"])
@@ -613,7 +866,7 @@ class Qwen4ExpPLESSDEmbedding(Qwen4ExpPLEEmbedding):
         self._device_ids = torch.empty_like(self._ids, device=self._device)
         self._host = torch.empty(
             (*shape, self.embedding_dim),
-            dtype=torch.bfloat16,
+            dtype=self.weight.dtype,
             device="cpu",
             pin_memory=True,
         )
@@ -660,6 +913,19 @@ class Qwen4ExpPLESSDEmbedding(Qwen4ExpPLEEmbedding):
         if self._ids_poll:
             logger.info("PLE SSD ids wait polls instead of blocking on the event")
         self._loaded_starts: set[int] = set()
+        if self._ram_section is not None:
+            logger.info(
+                "PLE RAM: %.2f GiB shared section '%s' (%s) mapped read-only, "
+                "%.2f GiB of rows [%d, %d) of %d, no pin budget spent",
+                self.org_vocab_size * self._table.row_bytes / 2**30,
+                self._ram_section,
+                self.weight.dtype,
+                (self.row_end - self.row_start) * self._table.row_bytes / 2**30,
+                self.row_start,
+                self.row_end,
+                self.org_vocab_size,
+            )
+            return
         logger.info(
             "PLE SSD: %.2f GiB on disk, %.2f GiB in rows [%d, %d) of %d, "
             "%d I/O workers, %d MiB row cache",
@@ -683,8 +949,15 @@ class Qwen4ExpPLESSDEmbedding(Qwen4ExpPLEEmbedding):
         return torch.empty(num_embeddings, embedding_dim, dtype=dtype, device="meta")
 
     def weight_loader(self, param, loaded_weight, checkpoint_start=None) -> None:
-        if checkpoint_start is None or loaded_weight.dtype != torch.bfloat16:
-            raise ValueError("PLE SSD requires checkpoint-split BF16 weights")
+        if checkpoint_start is None:
+            # Sidecar parameters such as the FP8 scale are not checkpoint
+            # splits; the base loader copies them onto the parameter directly.
+            super().weight_loader(param, loaded_weight)
+            return
+        if loaded_weight.dtype != self.weight.dtype:
+            raise ValueError(
+                "PLE offload requires checkpoint-split weights in the storage dtype"
+            )
         self._loaded_starts.add(checkpoint_start)
 
     def _read_and_copy(self, tokens: int) -> None:

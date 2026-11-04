@@ -94,6 +94,12 @@ param(
     # Host-side PLE ids are ON by default since 2026-10-29; -NoPleHostIds
     # restores the GPU ids path for a control instance.
     # Serve the PLE table from pinned host RAM (fp8 checkpoint, no SSD offload).
+    # Share one host-resident PLE table between services instead of pinning a copy each.
+    [switch]$PleShared,
+    [string]$PleSharedName = 'qwen38-ple-fp8',
+    # Second service: read PLE rows from the shared host-RAM section the first
+    # service owns, so both GPUs serve one in-memory table without a second copy.
+    [switch]$PleRamCache,
     [switch]$PleHostRam,
     [switch]$NoPleHostIds,
     [switch]$NoGraphs,
@@ -127,6 +133,16 @@ $launcher = "$repo\_dev\bin\_flashnext_struct_serve.ps1"
 # UnicodeDecodeError inside the build.
 $envScript = "$repo\_dev\bin\_env.ps1"
 if (Test-Path -LiteralPath $envScript) { . $envScript }
+
+if ($PleShared) {
+    # One pagefile-backed table shared by every service started with this name.
+    $PleHostRam = $true
+    $env:VLLM_PLE_SHARED_SECTION = $PleSharedName
+}
+if ($PleRamCache) {
+    # Attach to that table instead of pinning a second copy of it.
+    $env:VLLM_PLE_RAM_SECTION = $PleSharedName
+}
 $env:VSLANG = '1033'
 $env:PATH = "$Venv\.venv\Scripts;$env:PATH"
 
@@ -171,7 +187,8 @@ if ($MaxNumPartialPrefills -gt 0) {
 }
 if ($BlockSize -gt 0) { $args += @('-BlockSize', "$BlockSize") }
 if ($PrefixMatchUnit -gt 0) { $args += @('-PrefixMatchUnit', "$PrefixMatchUnit") }
-if (-not $PleHostRam) { $args += '-PleSsd' }
+if (-not $PleHostRam -and -not $PleRamCache) { $args += '-PleSsd' }
+if ($PleRamCache) { $args += @('-PleRamCache', '-PleRamSection', $PleSharedName) }
 if ($PSBoundParameters.ContainsKey('KvOffloadGb') -or $KvOffloadDir) {
     $args += @('-KvOffloadGb', "$KvOffloadGb")
     if ($KvOffloadDir) { $args += @('-KvOffloadDir', $KvOffloadDir) }

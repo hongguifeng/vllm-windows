@@ -98,6 +98,7 @@ $stdoutOffset = 0L
 $stderrOffset = 0L
 $started = Get-Date
 $healthUri = "http://127.0.0.1:$Port/health"
+$script:logScan = ''
 
 function Get-ServedModelIds([int]$p) {
     try {
@@ -112,7 +113,7 @@ function Get-ServedModelIds([int]$p) {
 function Show-LogDelta([string]$Path, [long]$Offset, [string]$Label) {
     if (-not (Test-Path -LiteralPath $Path)) { return $Offset }
     try {
-        $text = [System.IO.File]::ReadAllText($Path)
+        $text = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
     } catch {
         return $Offset
     }
@@ -120,6 +121,8 @@ function Show-LogDelta([string]$Path, [long]$Offset, [string]$Label) {
     $delta = $text.Substring([int]$Offset)
     if ($delta.Trim().Length -gt 0) {
         Write-Host ("[{0}] {1}" -f $Label, $delta.TrimEnd())
+    $script:logScan += "`n" + $delta
+    if ($script:logScan.Length -gt 300000) { $script:logScan = $script:logScan.Substring($script:logScan.Length - 150000) }
     }
     return [long]$text.Length
 }
@@ -127,6 +130,18 @@ function Show-LogDelta([string]$Path, [long]$Offset, [string]$Label) {
 while (((Get-Date) - $started).TotalSeconds -lt $TimeoutSec) {
     $stdoutOffset = Show-LogDelta $stdoutLog $stdoutOffset 'out'
     $stderrOffset = Show-LogDelta $stderrLog $stderrOffset 'err'
+
+    # A crashed engine core leaves the API server alive, so the child process
+    # check below never fires. Catch the fatal line in the log instead.
+    $fatal = $script:logScan
+    if ($fatal -match 'EngineCore failed to start|cudaHostRegister failed|CUDA error: an illegal memory access') {
+        Write-Host ''
+        Write-Host "ERROR: $Name hit a fatal error during startup" -ForegroundColor Red
+        Write-Host "stdout: $stdoutLog"
+        Write-Host "stderr: $stderrLog"
+        Write-Host 'stop    : D:\code\vllm-windows\stop_vllm.ps1'
+        exit 1
+    }
 
     try {
         $response = Invoke-WebRequest -Uri $healthUri -UseBasicParsing -TimeoutSec 3 -ErrorAction Stop

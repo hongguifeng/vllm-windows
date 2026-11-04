@@ -79,6 +79,11 @@ param(
     [string]$KvOffloadDir = '',
     [switch]$FullWeights,
     [switch]$PleSsd,
+    # Read PLE rows from a shared host-RAM section another instance owns instead
+    # of from the checkpoint. The section costs no pin budget here, so a second
+    # engine on another GPU serves the same table from one copy in host RAM.
+    [switch]$PleRamCache,
+    [string]$PleRamSection = 'qwen38-ple-fp8',
     # Compute the PLE n-gram ids on the host (VLLM_PLE_HOST_IDS=1). Measured on one
     # 170HX: +11% for single-user prose (low draft acceptance), neutral for code,
     # noisy at 4 users; each step then waits 11-14 ms on the staged copies, hidden
@@ -419,7 +424,12 @@ if ($KvDtype) {
 if ($IterDetails) {
     $argv += @('--enable-logging-iteration-details')
 }
-if ($PleSsd) {
+if ($PleRamCache) {
+    $env:VLLM_PLE_RAM_SECTION = $PleRamSection
+    # Rows come from local memory, so the row cache and the disk reader are idle.
+    $pleCfg = '{"ple_ssd_offload": true, "ple_ssd_cache_mb": 0, "ple_ssd_workers": 1'
+    $argv += @('--additional-config', (EscJson ($pleCfg + '}')))
+} elseif ($PleSsd) {
     $pleDll = 'D:/code/vllm-windows/_dev/out/ple_ssd_io/ple_ssd_io_win.dll'
     if (-not (Test-Path -LiteralPath "D:\code\vllm-windows\_dev\out\ple_ssd_io\ple_ssd_io_win.dll")) {
         Write-Host 'ERROR: ple_ssd_io_win.dll missing -- run _dev\bin\_ple_ssd_io_win_build.ps1' -ForegroundColor Red
