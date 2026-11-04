@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Qwen4Exp n-gram embeddings with device and pinned-host storage."""
 
+import ctypes
 import os
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from typing import ClassVar
@@ -49,6 +51,76 @@ from ..common.ple import PLEVocabParallelEmbedding
 from .ops.ple import ple_ngram_ids
 
 logger = init_logger(__name__)
+
+# Windows caps one cudaHostAlloc/cudaHostRegister at ~16 GiB (16 GiB succeeds,
+# 24 GiB returns cudaErrorMemoryAllocation) and torch's pinned allocator gives up
+# below that, while the fp8 table is 47.7 GiB. One VirtualAlloc reservation
+# registered in chunks keeps the device view contiguous, so the table can be
+# larger than the per-allocation cap; VLLM_PLE_PIN_CHUNK_MB selects the chunk.
+_PINNED_REGIONS: list[tuple[int, torch.Tensor]] = []
+
+
+def _pin_host_region(
+    num_embeddings: int, embedding_dim: int, dtype: torch.dtype
+) -> torch.Tensor:
+    chunk_mb = int(os.environ.get("VLLM_PLE_PIN_CHUNK_MB", "1024"))
+    if chunk_mb <= 0:
+        return torch.empty(
+            num_embeddings, embedding_dim, dtype=dtype, device="cpu", pin_memory=True
+        )
+    if sys.platform != "win32":
+        raise RuntimeError("chunked pinned allocation is only implemented on Windows")
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.VirtualAlloc.restype = ctypes.c_void_p
+    k32.VirtualAlloc.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    ]
+    itemsize = torch.empty(0, dtype=dtype).element_size()
+    nbytes = num_embeddings * embedding_dim * itemsize
+    ptr = int(k32.VirtualAlloc(None, nbytes, 0x3000, 0x04))
+    if not ptr:
+        raise RuntimeError(f"VirtualAlloc({nbytes}) failed: {ctypes.get_last_error()}")
+    rt = torch.cuda.cudart()
+    chunk = chunk_mb << 20
+    registered = 0
+    try:
+        while registered < nbytes:
+            n = min(chunk, nbytes - registered)
+            # A cold page cache can make one registration fail even though the
+            # budget is there; the OS trims standby between attempts.
+            for attempt in range(5):
+                rc = rt.cudaHostRegister(ptr + registered, n, 0)
+                if rc == 0:
+                    break
+                time.sleep(0.5)
+            if rc != 0:
+                raise RuntimeError(
+                    f"cudaHostRegister failed at {registered / 2**30:.2f} GiB of "
+                    f"{nbytes / 2**30:.2f} GiB (rc={rc}); lower "
+                    "VLLM_PLE_PIN_CHUNK_MB or free host memory"
+                )
+            registered += n
+    except Exception:
+        for off in range(0, registered, chunk):
+            rt.cudaHostUnregister(ptr + off)
+        k32.VirtualFree(ctypes.c_void_p(ptr), 0, 0x8000)
+        raise
+    buf = (ctypes.c_uint8 * nbytes).from_address(ptr)
+    tensor = torch.frombuffer(buf, dtype=torch.uint8).view(dtype)
+    tensor = tensor.view(num_embeddings, embedding_dim)
+    _PINNED_REGIONS.append((ptr, tensor))
+    logger.info(
+        "PLE pinned %d x %d %s = %.2f GiB in %d MiB registrations",
+        num_embeddings,
+        embedding_dim,
+        dtype,
+        nbytes / 2**30,
+        chunk_mb,
+    )
+    return tensor
 
 # VLLM_PLE_IDS_VERIFY=1 compares the host-computed ids against the GPU kernel
 # once every 200 steps; off by default because it adds a D2H on that step.
@@ -467,13 +539,7 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
         dtype: torch.dtype,
     ) -> torch.Tensor:
         """Allocate the complete PLE weight directly in pinned CPU memory."""
-        return torch.empty(
-            num_embeddings,
-            embedding_dim,
-            dtype=dtype,
-            device="cpu",
-            pin_memory=True,
-        )
+        return _pin_host_region(num_embeddings, embedding_dim, dtype)
 
     def _lookup(
         self,
@@ -1057,3 +1123,5 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 __all__ = [
     "Qwen4ExpNGramEmbedding",
 ]
+
+

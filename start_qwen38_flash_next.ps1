@@ -93,6 +93,8 @@ param(
     # measured +11% on single-user prose and neutral on code.
     # Host-side PLE ids are ON by default since 2026-10-29; -NoPleHostIds
     # restores the GPU ids path for a control instance.
+    # Serve the PLE table from pinned host RAM (fp8 checkpoint, no SSD offload).
+    [switch]$PleHostRam,
     [switch]$NoPleHostIds,
     [switch]$NoGraphs,
     [switch]$SkipGuard,
@@ -157,8 +159,8 @@ $args = @(
     '-PleCacheMb', "$PleCacheMb",
     '-PleWorkers', "$PleWorkers",
     '-PlePrefetchTokens', "$PlePrefetchTokens",
-    '-FullWeights',
-    '-PleSsd'
+    '-FullWeights'
+    # -PleSsd is appended below unless -PleHostRam is given.
 )
 if ($CaptureSizes) { $args += @('-CaptureSizes', $CaptureSizes) }
 if ($PrefillChunkWithDecodes -gt 0) {
@@ -169,6 +171,7 @@ if ($MaxNumPartialPrefills -gt 0) {
 }
 if ($BlockSize -gt 0) { $args += @('-BlockSize', "$BlockSize") }
 if ($PrefixMatchUnit -gt 0) { $args += @('-PrefixMatchUnit', "$PrefixMatchUnit") }
+if (-not $PleHostRam) { $args += '-PleSsd' }
 if ($KvOffloadGb -gt 0) {
     $args += @('-KvOffloadGb', "$KvOffloadGb")
     if ($KvOffloadDir) { $args += @('-KvOffloadDir', $KvOffloadDir) }

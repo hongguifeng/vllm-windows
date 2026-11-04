@@ -770,3 +770,68 @@ host ids 真正买到的是**步时 22.4 → 19.4 ms（−13%）**——比短�
 结论：**长上下文单并发下 7 个草稿仍是最优，默认不改。** 想按上下文长度动态调草稿数，
 现有 `num_speculative_tokens_per_batch_size` 是按并发数调的，不是按上下文长度，做不到这件事；
 真要做得改引擎（按 `max_model_len`/实际上下文选宽度），收益在 100k 约 +7%（7 vs 5），优先级低。
+
+---
+
+## 12. FP8 表进主机内存：112 GiB 内存下跑通（2026-11-04）
+
+内存从 87.9 → 111.9 GiB 后重测上限：
+
+| 项 | 87.9 GiB 时 | 111.9 GiB 时 |
+|---|---|---|
+| 可分块 pin 的总量 | 41 GiB | **53 GiB** |
+| 单次 `cudaHostAlloc` | 14 GiB 成功 / 16 失败 | **16 GiB 成功 / 24 失败** |
+| 表的连续需求 | 47.68 GiB | 47.68 GiB |
+
+总量够了（53 > 47.68），单次上限仍不够，所以仍需**分块注册**。
+
+### 12.1 造表（本地量化，不下载）
+
+HF 实测只有 3.1 MB/s（48 GiB 要 4 小时），改为本地把 95.37 GiB BF16 表量化成 FP8
+（`_dev/probe/_ple_fp8_build.py`，两遍扫描 + 逐 shard 保存）：
+
+- 128 个 shard、**47.68 GiB**，全局 absmax **0.08936**、scale **0.0001995**；
+- served 目录 = 30 个 hardlink + 128 个新 shard + 合并 index + `ple_embedding_dtype: float8_e4m3fn`；
+- 耗时：扫描 87 s、写出 240 s，额外磁盘 47.68 GiB。
+
+### 12.2 分块 pin 的分配器
+
+`_pin_host_region()`（`ngram_embedding.py`）：一次 `VirtualAlloc` 预留 47.68 GiB，
+按 `VLLM_PLE_PIN_CHUNK_MB`（默认 **1024**）分块 `cudaHostRegister`，失败重试 5×0.5 s。
+
+第一次用 8 GiB 块**失败**：转换刚写完 48 GiB，文件缓存把 free 压到 3.7 GiB，
+第 5 个块（累计 32 GiB）拿不到页。改成 1 GiB 块 + 重试后一次成功：
+
+```text
+PLE pinned 320001536 x 160 torch.float8_e4m3fn = 47.68 GiB in 1024 MiB registrations
+Initialized PLE ... quantization_method=Qwen4ExpPLEFp8EmbeddingMethod, pinned=True
+```
+
+起服 5 分钟，140 个 shard 加载完，health 200，输出正确（代码/算术抽查）。
+
+### 12.3 性能（同机、串行）
+
+| 项 | SSD（BF16 表，8 GiB 缓存） | 主机 FP8 表 |
+|---|---:|---:|
+| c1 结构化 / 代码 / 散文 | 191.8 / 250.0 / 125.1 | **222.8 / 277.1 / 137.1** |
+| 32k prefill TTFT | 8.4 s（11-03 测） | **7.8 s** |
+| 32k decode 步时 | 22.7 ms（11-03） | **19.7 ms** |
+| 100k prefill TTFT | 24.0 s（11-03） | **22.0 s** |
+| 100k decode 步时 | 22.4 ms（11-03） | **19.8 ms** |
+
+短上下文 c1 是同日串行对照（+10~16%）；长上下文的 SSD 数字来自 11-03，
+因为**这次 SSD 臂在 32k 上崩了**（见 §12.4），无法做同时刻对照。
+
+### 12.4 两个新发现
+
+1. **主机表与 SSD 服务不能共存**：47.68 GiB pinned 之后再起 SSD 臂，加载阶段就
+   `CUDA error: out of memory`（主机只剩 ~15 GiB）。本机只能二选一，A/B 必须串行。
+2. **SSD 臂在 32k 长上下文上崩溃**：`CUDA error: an illegal memory access`，
+   `-NoPleHostIds` 下同样复现，所以与 host ids 无关；每次请求带新 salt（无前缀缓存）时触发。
+   这是 SSD 路径的独立问题，阻塞长上下文的同时刻对照，需要单独 triage。
+
+### 12.5 结论（暂定）
+
+主机 FP8 表在**短上下文 + 长上下文单并发**上都不输 SSD，短上下文还快 10~16%；
+代价是 47.68 GiB 常驻内存、单服务、以及 SSD 路径当前不能用。最终是否保留，
+等 SSD 崩溃问题查清后再定。
