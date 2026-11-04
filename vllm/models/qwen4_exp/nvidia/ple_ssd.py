@@ -161,7 +161,9 @@ def _read_inline_tensor(path: str, header_len: int, info: dict) -> torch.Tensor:
 
 
 def _is_inline_readable(info: dict) -> bool:
-    return info["dtype"] in _INLINE_NUMPY_DTYPES or info["dtype"] in _INLINE_TORCH_DTYPES
+    return (
+        info["dtype"] in _INLINE_NUMPY_DTYPES or info["dtype"] in _INLINE_TORCH_DTYPES
+    )
 
 
 # Map an existing pagefile-backed section read-only: the pages stay pageable and
@@ -508,7 +510,11 @@ class PLESSDTable:
                 header, data_start = headers[filename]
                 info = header[key]
                 shape = info["shape"]
-                if info["dtype"] != expected_dtype or len(shape) != 2 or shape[1] != dim:
+                if (
+                    info["dtype"] != expected_dtype
+                    or len(shape) != 2
+                    or shape[1] != dim
+                ):
                     raise ValueError(
                         f"PLE offload requires {expected_dtype} [rows, {dim}]: {key}"
                     )

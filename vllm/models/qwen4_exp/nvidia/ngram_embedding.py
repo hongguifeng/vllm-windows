@@ -79,8 +79,8 @@ def _register_pinned_chunks(ptr: int, nbytes: int, chunk_mb: int) -> None:
                 time.sleep(0.5)
             if rc != 0:
                 raise RuntimeError(
-                    f"cudaHostRegister failed at {registered / 2 ** 30:.2f} GiB of "
-                    f"{nbytes / 2 ** 30:.2f} GiB (rc={rc}); lower "
+                    f"cudaHostRegister failed at {registered / 2**30:.2f} GiB of "
+                    f"{nbytes / 2**30:.2f} GiB (rc={rc}); lower "
                     "VLLM_PLE_PIN_CHUNK_MB or free host memory"
                 )
             registered += n
@@ -164,7 +164,7 @@ def _pin_shared_section(
         num_embeddings,
         embedding_dim,
         dtype,
-        nbytes / 2 ** 30,
+        nbytes / 2**30,
         chunk_mb,
     )
     return tensor
@@ -207,10 +207,11 @@ def _pin_host_region(
         num_embeddings,
         embedding_dim,
         dtype,
-        nbytes / 2 ** 30,
+        nbytes / 2**30,
         chunk_mb,
     )
     return tensor
+
 
 # VLLM_PLE_IDS_VERIFY=1 compares the host-computed ids against the GPU kernel
 # once every 200 steps; off by default because it adds a D2H on that step.
@@ -1217,5 +1218,3 @@ class Qwen4ExpNGramEmbedding(nn.Module):
 __all__ = [
     "Qwen4ExpNGramEmbedding",
 ]
-
-

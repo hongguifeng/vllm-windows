@@ -267,6 +267,7 @@ pinned 4.00 GiB: allocate 0.9 s, device view 0.0 s     # 48 GiB 外推 ~11 s
 ## 7. 建议顺序
 
 **P0（半天，不停生产）**
+
 1. 用 `:9394` 做 §6.2 的 A/B：DFlash 调度 7/5/3 + `--mamba-ssm-cache-dtype bfloat16`，用 §3 harness 复测 c1/c4。
    通过就写回 `start_qwen38_flash_next.ps1` 的默认档（新增 `-SpecSchedule` 传参，默认 `[[1,2,7],[3,4,5],[5,48,3]]`）。
 2. 把 §3 的 harness 纳入 `_dev/bench/`（它已经是配方发布的同款口径，正好补上"可对外比较"的空缺）。
@@ -281,7 +282,7 @@ pinned 4.00 GiB: allocate 0.9 s, device view 0.0 s     # 48 GiB 外推 ~11 s
 
 **P2（仅当需要 >8 并发）**
 
-7. 移植 RecoverSSM（§6.3），再谈 `MAX_SEQS=48`。
+1. 移植 RecoverSSM（§6.3），再谈 `MAX_SEQS=48`。
 
 **验收口径**（避免重复本轮的口径错）：同一 harness、同一 prompt、同一 token 数、同一并发、
 独占机器（至少停掉另一个引擎）、记 `completion_tokens` 而不是 chunk 数。
@@ -305,12 +306,6 @@ pinned 4.00 GiB: allocate 0.9 s, device view 0.0 s     # 48 GiB 外推 ~11 s
 它的 296 tok/s 不是"新内核"，同协议下我们是它的 77–100 %。移植的收益是单用户 +15~25 %、prefill/TTFT 改善，
 代价是**本机只能跑一个服务**；而 4 用户 code 我们已经打平。所以先做零代价的草稿调度 A/B，
 再用 `--gib 48` 探针决定要不要为这 15–25 % 付掉第二个服务。
-
-
-
-
-
-
 
 ---
 
@@ -375,8 +370,6 @@ pinned 4.00 GiB: allocate 0.9 s, device view 0.0 s     # 48 GiB 外推 ~11 s
 - 配方能跑，是因为 Linux 上 `cudaHostAlloc` 没有这层 WDDM 预算（它用的是 `mlock` 语义），
   且它要求 96 GB 以上内存；这正是"Linux 容器配方"与"Windows 原生"的**平台性差异**，
   不是配置差异。
-
-
 
 ### 10.5 如果内存加到 128 GiB：两个实例共享一份表（关键机制已实测）
 
@@ -499,7 +492,6 @@ host 侧要拿同样的一批 draft（调度侧 `SchedulerOutput.spec_decode_tok
 从而优先 import 仓库里的 `vllm/`（未编译扩展），所以本机只能用
 `.flashnext-root/.venv` + 探针验证；正式 pytest 用例要等有编译环境的机器再加。
 
-
 ### 11.7 第一版实现与实测（2026-10-28 深夜）
 
 实现（全部 `VLLM_PLE_HOST_IDS` 默认关，行为不变）：
@@ -565,8 +557,8 @@ PLE SSD prefetch hook: 1600 calls, last ids on cuda      ← 内层钩子每步�
 - 而 `model.forward → _start_layer_ple_prefetch → ple_layer.start_prefetch →
   ngram_embedding.start_prefetch` 这层普通 Python 只在**捕获**时跑一次；
 - 我把 host 分支挂在了最外层 `ngram_embedding.start_prefetch`，于是：
-  - 稳态里永远走不到它 → 每步仍是 GPU 算 ids + D2H；
-  - `VLLM_PLE_IDS_VERIFY` 那条 "step 0 match" 正是**捕获时**那一次（它证明了数值一致，但不代表生效）。
+    - 稳态里永远走不到它 → 每步仍是 GPU 算 ids + D2H；
+    - `VLLM_PLE_IDS_VERIFY` 那条 "step 0 match" 正是**捕获时**那一次（它证明了数值一致，但不代表生效）。
 
 这也解释了实测：instrumented 版本的 c1 是 196.3 / 231.6 / 119.1，与基线（176–204 / 242–245 / 121–126）
 没有区别——因为行为完全没变。
