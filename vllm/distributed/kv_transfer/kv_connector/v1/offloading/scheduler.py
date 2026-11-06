@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import time
+from collections import deque
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import chain, islice
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import KVCacheEvent
@@ -59,6 +60,12 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
 logger = init_logger(__name__)
 
 KV_LOAD_TIERS_KEY = "kv_load_tiers"
@@ -81,6 +88,38 @@ class TransferJobStatus:
     deferred_fence_block_ids: list[int] | None = None
     # Store source blocks fenced when the transfer is created.
     fenced_block_ids: list[int] | None = None
+
+
+@dataclass(slots=True)
+class PendingEvictChunk:
+    """A fully computed chunk whose store waits until its blocks are evicted.
+
+    Registered when the chunk is computed, copied when the GPU free-queue walk
+    reaches one of its blocks. Keeping the registration alive is what makes the
+    store proportional to evictions instead of to prefill traffic.
+    """
+
+    chunk_key: tuple[ReqId, int]
+    req_context: ReqContext
+    # group_idx -> offload key of this chunk in that group.
+    keys: dict[int, OffloadKey] = field(default_factory=dict)
+    # group_idx -> GPU block ids the chunk occupies in that group.
+    blocks: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    # group_idx -> index of the chunk's first block within the group's table.
+    start_indices: dict[int, int] = field(default_factory=dict)
+    # group_idx -> content hash of each block at registration time. A block that
+    # was reallocated and overwritten no longer matches, which keeps a stale
+    # registration from copying another request's KV under this chunk's key.
+    block_hashes: dict[int, tuple[Any, ...]] = field(
+        default_factory=dict
+    )
+    # False until the hashes were captured one step after registration: hashes
+    # only exist after the forward pass that wrote the chunk, so they are read
+    # on the following step.
+    hashes_final: bool = False
+    # Engine step the chunk was registered in; a chunk is never stored in the
+    # same step its KV is written.
+    registered_step: int = 0
 
 
 class GroupOffloadConfig(NamedTuple):
@@ -630,6 +669,51 @@ class OffloadingConnectorScheduler:
         # be freed before a request finishes).
         self._block_id_to_pending_jobs: dict[int, set[int]] = {}
 
+        # Write-back ("store on evict") state. When enabled through
+        # kv_connector_extra_config={"store_on_evict": true}, computed chunks
+        # are only registered here; the copy happens when the GPU free queue
+        # walks up to their blocks, so a workload that never evicts pays no
+        # store traffic at all.
+        extra_config = getattr(spec, "extra_config", {}) or {}
+        self._store_on_evict = bool(extra_config.get("store_on_evict", False))
+        # Chunks currently waiting for eviction, indexed by (req_id, chunk_idx).
+        self._pending_evict_chunks: dict[tuple[ReqId, int], PendingEvictChunk] = {}
+        # block_id -> the chunk it belongs to (a block can be shared by several
+        # requests through the prefix cache; the newest registration wins).
+        self._pending_evict: dict[int, PendingEvictChunk] = {}
+        # In-flight write-back jobs.
+        self._evict_jobs: dict[
+            int, tuple[TransferJob, PendingEvictChunk, ReqContext, int]
+        ] = {}
+        # Write-back jobs are allowed per step; each one pins a whole chunk, so
+        # this also bounds how many blocks we keep out of the queue.
+        # Chunks copied per step. A prefix chain is only useful when it lands as
+        # a whole, and eviction reuses its blocks within a step or two, so this
+        # has to cover a chain: 15 chunks for a 24K prefix at 1680 tokens/block.
+        self._evict_credits = int(extra_config.get("store_on_evict_credits", 16))
+        self._evict_credits_max = self._evict_credits
+        # How many blocks at the head of the free queue we inspect per step.
+        # Those are the blocks the allocator hands out next, so this is the
+        # window in which a chunk is "about to be evicted".
+        self._evict_scan_window = int(extra_config.get("store_on_evict_window", 16))
+        # Chunks waiting to be copied, in the order they were queued. A prefix is
+        # only reusable when it is contiguous, so once one chunk of a request is
+        # about to be evicted the earlier chunks are queued ahead of it and the
+        # backlog drains at `store_on_evict_credits` chunks per step.
+        self._evict_backlog: deque[PendingEvictChunk] = deque()
+        self._evict_queued: set[tuple[ReqId, int]] = set()
+        # Chunks whose block hashes are not captured yet; see PendingEvictChunk.
+        self._evict_unhashed: list[PendingEvictChunk] = []
+        self._wb_logged_reasons: set[str] = set()
+        # How far back one eviction event may reach into a request's prefix.
+        self._evict_cascade_max = int(extra_config.get("store_on_evict_cascade", 64))
+        self._evict_job_timeout = int(
+            extra_config.get("store_on_evict_job_timeout", 4000)
+        )
+        self._step_counter = 0
+        self._gpu_block_pool: BlockPool | None = None
+        self._wb_logged_groups: set[int] = set()
+
         self._events_tracker = OffloadingEventsTracker(spec.kv_events_config)
 
     def _maybe_observe_lookup_async_delay(
@@ -648,6 +732,10 @@ class OffloadingConnectorScheduler:
         job_id = self._job_counter
         self._job_counter += 1
         return job_id
+
+    def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
+        """Borrow the GPU block pool so write-back can watch the free queue."""
+        self._gpu_block_pool = gpu_block_pool
 
     def _remove_pending_job(self, job_id: int, block_ids: list[int] | None) -> None:
         for bid in block_ids or ():
@@ -1544,6 +1632,14 @@ class OffloadingConnectorScheduler:
             for group_config, group_state in zip(
                 self.config.kv_group_configs, req_status.group_states
             ):
+                # Write-back defers full-attention groups only: sliding-window
+                # blocks go stale before eviction, and an EAGLE group's trailing
+                # chunk has no stable hash.
+                defer_store = (
+                    self._store_on_evict
+                    and group_config.sliding_window_size_in_chunks is None
+                    and not group_config.is_eagle_group
+                )
                 num_chunks = req_status.storable_chunks(
                     group_config, group_state, num_offloadable_tokens
                 )
@@ -1652,6 +1748,17 @@ class OffloadingConnectorScheduler:
                         block_mask[key_idx * blocks_per_chunk + b]
                         for b in range(blocks_per_chunk)
                     ):
+                        continue
+                    if defer_store:
+                        self._register_evict_chunk(
+                            req_id,
+                            req_status,
+                            group_config.group_idx,
+                            abs_chunk_idx,
+                            offload_key,
+                            group_state.block_ids,
+                            blocks_per_chunk,
+                        )
                         continue
                     new_offload_keys.append(offload_key)
 
@@ -1773,9 +1880,372 @@ class OffloadingConnectorScheduler:
 
         return store_jobs
 
+    # --- write-back (store on evict) -------------------------------------
+
+    def _register_evict_chunk(
+        self,
+        req_id: ReqId,
+        req_status: RequestOffloadState,
+        group_idx: int,
+        chunk_idx: int,
+        key: OffloadKey,
+        block_ids: Sequence[int],
+        blocks_per_chunk: int,
+    ) -> None:
+        """Remember a computed chunk; its copy waits for eviction."""
+        chunk_key = (req_id, chunk_idx)
+        chunk = self._pending_evict_chunks.get(chunk_key)
+        if chunk is None:
+            chunk = PendingEvictChunk(
+                chunk_key=chunk_key,
+                req_context=req_status.req_context,
+                registered_step=self._step_counter,
+            )
+            self._pending_evict_chunks[chunk_key] = chunk
+
+        start = chunk_idx * blocks_per_chunk
+        chunk_ids: list[int] = []
+        first_idx: int | None = None
+        for offset in range(blocks_per_chunk):
+            pos = start + offset
+            if pos >= len(block_ids):
+                break
+            block_id = block_ids[pos]
+            if block_id == 0:
+                continue
+            if first_idx is None:
+                first_idx = pos
+            chunk_ids.append(block_id)
+        if not chunk_ids or first_idx is None:
+            return
+
+        chunk.keys[group_idx] = key
+        chunk.blocks[group_idx] = tuple(chunk_ids)
+        chunk.start_indices[group_idx] = first_idx
+        for block_id in chunk_ids:
+            self._pending_evict[block_id] = chunk
+        if not chunk.hashes_final and chunk not in self._evict_unhashed:
+            self._evict_unhashed.append(chunk)
+        if group_idx not in self._wb_logged_groups:
+            self._wb_logged_groups.add(group_idx)
+            logger.debug(
+                "write-back: deferring group %d (blocks_per_chunk=%d, chunk %d)",
+                group_idx,
+                blocks_per_chunk,
+                chunk_idx,
+            )
+
+    def _wb_log_once(self, reason: str, *args: Any) -> None:
+        if reason in self._wb_logged_reasons:
+            return
+        self._wb_logged_reasons.add(reason)
+        logger.info("write-back diag: %s %s", reason, args)
+
+    def _make_reuse_watcher(
+        self, chunk: PendingEvictChunk
+    ) -> "Callable[[KVCacheBlock], None]":
+        """Callback for `BlockPool.set_reuse_watcher`.
+
+        Bound to one chunk so a stale watcher cannot invalidate a newer
+        registration that happens to reuse the same block id.
+        """
+
+        def _on_reuse(block: "KVCacheBlock") -> None:
+            if self._pending_evict.get(block.block_id) is chunk:
+                self._drop_evict_chunk(chunk)
+
+        return _on_reuse
+
+    def _drop_evict_chunk(self, chunk: PendingEvictChunk) -> None:
+        """Forget a registered chunk without copying it."""
+        self._pending_evict_chunks.pop(chunk.chunk_key, None)
+        self._evict_queued.discard(chunk.chunk_key)
+        for group_ids in chunk.blocks.values():
+            for block_id in group_ids:
+                if self._pending_evict.get(block_id) is chunk:
+                    del self._pending_evict[block_id]
+
+    def _iter_free_head_blocks(self) -> Iterable["KVCacheBlock"]:
+        """Walk the blocks the allocator will hand out next, in order."""
+        pool = self._gpu_block_pool
+        assert pool is not None
+        queue = pool.free_block_queue
+        node = queue.fake_free_list_head.next_free_block
+        tail = queue.fake_free_list_tail
+        scanned = 0
+        while node is not None and node is not tail:
+            yield node
+            scanned += 1
+            if scanned >= self._evict_scan_window:
+                return
+            node = node.next_free_block
+
+    def _enqueue_prefix_chain(self, chunk: PendingEvictChunk) -> None:
+        """Queue the chunks before `chunk` so the prefix stays contiguous.
+
+        Eviction walks a prefix backwards: the free-queue head holds the tail of
+        the hash chain first. Copying only what the walk touches would store the
+        last chunks first, and a prefix lookup that needs chunk 0 would still
+        miss. Queueing 0..N keeps the stored prefix usable as it lands.
+        """
+        req_id, chunk_idx = chunk.chunk_key
+        if chunk_idx >= 0:
+            start = max(0, chunk_idx - self._evict_cascade_max + 1)
+            for idx in range(start, chunk_idx):
+                earlier = self._pending_evict_chunks.get((req_id, idx))
+                if earlier is None:
+                    continue
+                key = earlier.chunk_key
+                if key in self._evict_queued:
+                    continue
+                self._evict_queued.add(key)
+                self._evict_backlog.append(earlier)
+        key = chunk.chunk_key
+        if key not in self._evict_queued:
+            self._evict_queued.add(key)
+            self._evict_backlog.append(chunk)
+
+    def _build_eviction_store_jobs(self) -> dict[int, TransferJob]:
+        """Copy registered chunks whose blocks are about to be reused."""
+        pool = self._gpu_block_pool
+        if not self._store_on_evict or not self._pending_evict or pool is None:
+            return {}
+
+        # Abandon jobs the worker never reported: their blocks stay pinned, so
+        # without this a lost completion would freeze write-back and leak pins.
+        for job_id, entry in list(self._evict_jobs.items()):
+            if self._step_counter - entry[3] <= self._evict_job_timeout:
+                continue
+            logger.warning("write-back: abandoning stuck job %d", job_id)
+            self._abandon_evict_job(job_id)
+
+        # Hashes land after the forward pass that wrote a chunk, so capture them
+        # one step after registration; from then on they detect block reuse.
+        still_unhashed: list[PendingEvictChunk] = []
+        for chunk in self._evict_unhashed:
+            if self._pending_evict_chunks.get(chunk.chunk_key) is not chunk:
+                continue
+            if chunk.registered_step >= self._step_counter:
+                still_unhashed.append(chunk)
+                continue
+            chunk.block_hashes = {
+                group_idx: tuple(pool.blocks[b].block_hash for b in ids)
+                for group_idx, ids in chunk.blocks.items()
+            }
+            chunk.hashes_final = True
+            self._wb_log_once("captured-hashes", chunk.chunk_key, chunk.block_hashes)
+        self._evict_unhashed = still_unhashed
+
+        # A chunk whose block reached the head is being evicted now: pull its
+        # whole prefix into the backlog (once per step is enough, the backlog
+        # drains over the following steps).
+        if self._evict_credits > 0:
+            for node in self._iter_free_head_blocks():
+                cand = self._pending_evict.get(node.block_id)
+                if cand is None or cand.chunk_key in self._evict_queued:
+                    continue
+                # A chunk computed in the current step may still be written by
+                # the step in flight; never copy it now.
+                if cand.registered_step >= self._step_counter:
+                    continue
+                self._wb_log_once("scan-hit", cand.chunk_key)
+                self._enqueue_prefix_chain(cand)
+                break
+
+        store_jobs: dict[int, TransferJob] = {}
+        while self._evict_backlog and self._evict_credits > 0:
+            chunk = self._evict_backlog.popleft()
+            self._evict_queued.discard(chunk.chunk_key)
+            if self._pending_evict_chunks.get(chunk.chunk_key) is not chunk:
+                continue
+            job = self._prepare_evict_store(chunk)
+            if job is not None:
+                job_id, transfer_job = job
+                store_jobs[job_id] = transfer_job
+        return store_jobs
+
+    def _prepare_evict_store(
+        self, chunk: PendingEvictChunk
+    ) -> tuple[int, TransferJob] | None:
+        pool = self._gpu_block_pool
+        assert pool is not None
+        blocks = [
+            pool.blocks[block_id]
+            for group_ids in chunk.blocks.values()
+            for block_id in group_ids
+        ]
+        if not blocks:
+            return None
+        # A block that was reallocated in an earlier step holds another request's
+        # KV; copying it under this chunk's key would corrupt the tier. Two cases
+        # are still ours: the hash is unchanged, or the block was handed out by
+        # this step's scheduling, whose forward pass has not run yet.
+        if chunk.hashes_final:
+            for group_idx, group_ids in chunk.blocks.items():
+                recorded = chunk.block_hashes.get(group_idx, ())
+                for pos, block_id in enumerate(group_ids):
+                    if pos >= len(recorded):
+                        self._wb_log_once("drop-no-hash-record", chunk.chunk_key)
+                        self._drop_evict_chunk(chunk)
+                        return None
+                    if block_id in self._current_batch_allocated_block_ids:
+                        continue
+                    expected = recorded[pos]
+                    if expected is None:
+                        self._wb_log_once(
+                            "drop-hash-none", chunk.chunk_key, group_idx, pos
+                        )
+                        self._drop_evict_chunk(chunk)
+                        return None
+                    if pool.blocks[block_id].block_hash != expected:
+                        self._wb_log_once(
+                            "drop-hash-mismatch",
+                            chunk.chunk_key,
+                            group_idx,
+                            pos,
+                            expected,
+                            pool.blocks[block_id].block_hash,
+                        )
+                        self._drop_evict_chunk(chunk)
+                        return None
+        # Borrow a reference to every block of the chunk so nothing reuses it
+        # while the copy is in flight.
+        pool.touch(blocks)
+        # The request that produced this chunk is long gone, so give the manager
+        # a fresh context for the deferred store: it refuses new keys for a
+        # finalized request. The id is unique per chunk because the tiering
+        # manager indexes per-request state by req_id.
+        evict_context = ReqContext(
+            req_id=f"evict-{chunk.chunk_key[0]}-{chunk.chunk_key[1]}"
+        )
+        self.manager.on_new_request(evict_context)
+        store_output = self.manager.prepare_store(
+            list(chunk.keys.values()), evict_context
+        )
+        if store_output is None or not store_output.keys_to_store:
+            self.manager.on_request_finished(evict_context)
+            self._release_evict_blocks(chunk, blocks)
+            return None
+
+        src_block_ids: list[int] = []
+        group_sizes: list[int] = []
+        block_indices: list[int] = []
+        accepted_keys = set(store_output.keys_to_store)
+        for group_idx in range(len(self.config.kv_group_configs)):
+            ids = chunk.blocks.get(group_idx)
+            if not ids or chunk.keys.get(group_idx) not in accepted_keys:
+                group_sizes.append(0)
+                block_indices.append(0)
+                continue
+            src_block_ids.extend(ids)
+            group_sizes.append(len(ids))
+            block_indices.append(chunk.start_indices[group_idx])
+
+        job_id = self._generate_job_id()
+        self._jobs[job_id] = TransferJobStatus(
+            req_id=chunk.chunk_key[0],
+            pending_count=self.config.num_workers,
+            keys=set(store_output.keys_to_store),
+            is_store=True,
+            deferred_fence_block_ids=None,
+            fenced_block_ids=None,
+        )
+        transfer_job = TransferJob(
+            req_id=chunk.chunk_key[0],
+            src_spec=GPULoadStoreSpec(
+                src_block_ids, group_sizes=group_sizes, block_indices=block_indices
+            ),
+            dst_spec=store_output.store_spec,
+        )
+        self._evict_jobs[job_id] = (
+            transfer_job,
+            chunk,
+            evict_context,
+            self._step_counter,
+        )
+        self._evict_credits -= 1
+        del self._pending_evict_chunks[chunk.chunk_key]
+        self._wb_log_once("stored", chunk.chunk_key, len(store_output.keys_to_store))
+        logger.debug(
+            "write-back store job %d: %d keys, groups %s (req %s chunk %d)",
+            job_id,
+            len(store_output.keys_to_store),
+            sorted(chunk.keys),
+            chunk.chunk_key[0],
+            chunk.chunk_key[1],
+        )
+        return job_id, transfer_job
+
+    def _release_evict_blocks(
+        self, chunk: PendingEvictChunk, blocks: Sequence["KVCacheBlock"] | None = None
+    ) -> None:
+        """Drop the borrowed references and stop tracking the chunk's blocks."""
+        self._drop_evict_chunk(chunk)
+        if blocks is None:
+            pool = self._gpu_block_pool
+            if pool is None:
+                return
+            blocks = [
+                pool.blocks[block_id]
+                for group_ids in chunk.blocks.values()
+                for block_id in group_ids
+            ]
+        pool = self._gpu_block_pool
+        assert pool is not None
+        watcher = self._make_reuse_watcher(chunk)
+        for block in blocks:
+            # A request may have freed the block while the copy was in flight.
+            if block.is_null or block.ref_cnt <= 0:
+                continue
+            pool.unpin_blocks([block], watcher)
+
+    def _abandon_evict_job(self, job_id: int) -> None:
+        """Give up on a write-back job whose completion never arrived."""
+        entry = self._evict_jobs.pop(job_id, None)
+        if entry is None:
+            return
+        _, chunk, evict_context, _ = entry
+        job_status = self._jobs.pop(job_id, None)
+        keys: set[OffloadKey] = (
+            set(job_status.keys) if job_status is not None else set()
+        )
+        self.manager.complete_store(keys, evict_context, success=False)
+        self.manager.on_request_finished(evict_context)
+        self._release_evict_blocks(chunk)
+        self._evict_credits += 1
+
+    def _reset_writeback(self) -> None:
+        """Drop write-back state on a cache reset; the pool is rebuilt."""
+        for chunk in list(self._pending_evict_chunks.values()):
+            self._drop_evict_chunk(chunk)
+        for job_id in list(self._evict_jobs):
+            entry = self._evict_jobs.pop(job_id)
+            self.manager.on_request_finished(entry[2])
+            self._jobs.pop(job_id, None)
+        self._pending_evict.clear()
+        self._pending_evict_chunks.clear()
+        self._evict_backlog.clear()
+        self._evict_queued.clear()
+        self._evict_unhashed.clear()
+        self._evict_credits = self._evict_credits_max
+
+    def _finish_evict_job(self, job_id: int, keys: set[OffloadKey]) -> bool:
+        """Complete a write-back job. Returns True if the job was ours."""
+        entry = self._evict_jobs.pop(job_id, None)
+        if entry is None:
+            return False
+        _, chunk, evict_context, _ = entry
+        self.manager.complete_store(keys, evict_context)
+        self.manager.on_request_finished(evict_context)
+        self._release_evict_blocks(chunk)
+        self._evict_credits += 1
+        logger.debug("write-back: job %d completed, %d keys", job_id, len(keys))
+        return True
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
+        self._step_counter += 1
         self._update_req_states(scheduler_output)
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
@@ -1808,9 +2278,10 @@ class OffloadingConnectorScheduler:
 
         partial_store_jobs = self._build_partial_tail_store_jobs(scheduler_output)
         normal_store_jobs = self._build_store_jobs(scheduler_output)
+        evict_store_jobs = self._build_eviction_store_jobs()
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
-            store_jobs=partial_store_jobs | normal_store_jobs,
+            store_jobs=partial_store_jobs | normal_store_jobs | evict_store_jobs,
             jobs_to_flush=self._current_batch_jobs_to_flush,
         )
 
@@ -1893,6 +2364,12 @@ class OffloadingConnectorScheduler:
             if job_status.pending_count > 0:
                 continue
             assert job_status.pending_count == 0
+
+            # Write-back jobs outlive their request, so they complete before
+            # the per-request bookkeeping below.
+            if self._finish_evict_job(job_id, job_status.keys):
+                del self._jobs[job_id]
+                continue
 
             req_status = self._req_status[job_status.req_id]
             if job_status.is_store:
@@ -2017,6 +2494,7 @@ class OffloadingConnectorScheduler:
         self._stale_job_threshold = self._job_counter
         self._jobs.clear()
         self._block_id_to_pending_jobs.clear()
+        self._reset_writeback()
 
         # The manager pool is empty; pending event payloads and announced
         # reference counts are stale.

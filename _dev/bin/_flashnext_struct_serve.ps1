@@ -68,15 +68,32 @@ param(
     # reload is about a second against re-prefilling at ~3.3k tok/s), not for
     # concurrency: admission is still bounded by the GPU block pool. On Windows
     # it is a real file under -KvOffloadDir, so it costs disk, not committed
-    # memory, and it stays pageable, which measures 7%-17% slower prefill. Off by
-    # default; -KvOffloadGb 16 turns it on.
-    [int]$KvOffloadGb = 0,
+    # memory, and it stays pageable, which measures 7%-17% slower prefill. On by
+    # default (with write-back the tax is ~2% on a cold prefill); pass
+    # -KvOffloadGb 0 for pure batch scanning.
+    [int]$KvOffloadGb = 16,
     # Empty (default) derives <base>\<Port>, so two instances on one host each
     # own their region file and their disk cache instead of sharing one
     # directory: the tier's startup sweep only touches its own directory, and a
     # per-instance path cannot be reclaimed while another instance still maps
     # it. Pass an explicit directory to share a content-addressed cache.
     [string]$KvOffloadDir = '',
+    # Which connector backs the host tier. "OffloadingConnector" is the native
+    # write-through path (every prefill step stores what it computed);
+    # "SimpleCPUOffloadConnector" with -KvOffloadLazy stores cached blocks only as
+    # the GPU free queue walks toward them (write-back).
+    [string]$KvOffloadConnector = 'OffloadingConnector',
+    [switch]$KvOffloadLazy,
+    # OffloadingConnector write-back: store a computed chunk only when its
+    # blocks are about to be evicted (kv_connector_extra_config.store_on_evict).
+    # On by default; -KvOffloadWriteThrough restores write-through.
+    [switch]$KvOffloadStoreOnEvict = $true,
+    [switch]$KvOffloadWriteThrough,
+    # Store a block only after the prefix cache has looked it up this many times
+    # (0 = engine default, store every block once at the end of its first step).
+    # A value >1 is a write-volume probe: it cuts the tier's D2H traffic in
+    # proportion, which is how we tell a per-block tax from a per-byte one.
+    [int]$KvOffloadStoreThreshold = 0,
     [switch]$FullWeights,
     [switch]$PleSsd,
     # Read PLE rows from a shared host-RAM section another instance owns instead
@@ -411,8 +428,23 @@ if ($KvOffloadGb -gt 0) {
     # Windows backs the tier with a real file; keep it off the system drive.
     $env:VLLM_OFFLOAD_REGION_DIR = $KvOffloadDir
     $tierBytes = [long]($KvOffloadGb * 1GB)
-    $kv = '{"kv_connector": "OffloadingConnector", "kv_role": "kv_both", ' +
-        '"kv_connector_extra_config": {"cpu_bytes_to_use": ' + $tierBytes + '}}'
+    $extra = '{"cpu_bytes_to_use": ' + $tierBytes
+    if ($KvOffloadStoreThreshold -gt 0) {
+        $extra += ', "store_threshold": ' + $KvOffloadStoreThreshold
+    }
+    if ($KvOffloadLazy) {
+        # SimpleCPUOffloadConnector only: store cached GPU blocks as the free
+        # queue walks toward them instead of after every prefill step.
+        $extra += ', "lazy_offload": true'
+    }
+    if ($KvOffloadStoreOnEvict -and -not $KvOffloadWriteThrough) {
+        # OffloadingConnector write-back: register computed chunks and copy them
+        # only when the GPU free queue walks up to their blocks.
+        $extra += ', "store_on_evict": true'
+    }
+    $extra += '}'
+    $kv = '{"kv_connector": "' + $KvOffloadConnector + '", "kv_role": "kv_both", ' +
+        '"kv_connector_extra_config": ' + $extra + '}'
     $argv += @('--kv-transfer-config', (EscJson $kv))
 }
 if ($PrefixMatchUnit -gt 0) {
