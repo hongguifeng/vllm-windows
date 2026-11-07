@@ -722,26 +722,39 @@ kv_offload_store_size_count 16
 - 上一轮被强杀留下的 535 MB 区域文件被下一次启动扫掉了（`Reclaimed stale ...`），
   这正是为 Windows 不能 unlink 映射文件而加的那套逻辑。
 
-#### B10.2 没有验证到的部分
+#### B10.2 回填路径：一开始以为坏了，其实是 tier 太小
 
-`CPU_to_GPU` 一直是 0 —— 重放完全相同的 prompt 也没有触发 host tier 回填。
-这一版没有 `/reset_prefix_cache` 路由（`/metrics` 里只有 9 次 lookup、0 次 load），
-而 256 个 GPU block 的压力还不足以把第一个 prompt 挤出 prefix cache。所以
-**load/promotion 路径这次只有单测覆盖**（`offloading_connector/test_scheduler.py`
-316 条），没有端到端信号。
+第一版探针只看到 `CPU_to_GPU = 0`，当时怀疑是这批改动弄坏了 load 路径。
+两个实验把它定性了：
 
-顺带记录两个观察，都还没定性：
+1. **回到基线复现**：`git reset --hard b36a734184`（本次任何改动之前）跑同一个探针，
+   结果逐字节相同 —— `stored=615776256`、`loaded=0`。所以不是这批改动引入的；
+2. **真正的原因**：`cpu_bytes_to_use=512MB`，而探针写了 **615 MB**。host tier 比工作集还小，
+   LRU 正好把最早写入的 prompt 0 挤掉，回放自然 MISS。
 
-- 有一个 0 字节的 `vllm_offload_<same-engine-id>.mmap` 残留，而那一轮是正常 store 了
-  56 MB 的。0 字节说明「赢了 O_EXCL 但没走到 ftruncate」这个窗口被踩过，但同一轮又
-  确实在往映射里写 —— 两种现象对不上，暂时只能记下来，下次启动会被 sweep 掉，不影响功能；
-- `kv_offload_cpu_cache_usage_perc` 在存了 56 MB 之后仍然是 0.0。看代码，
-  `num_used = allocated - free - evictable`，存完的 chunk 计入 evictable，所以 0 是
-  这个指标的定义，不是 bug。
+把 tier 加到 2 GiB、其他不变，同样的探针立刻出现回填：
 
-启动这套环境还踩了两个非代码的坑，记在这里免得重复：`vllm ... api_server` 从脚本里
-启动时要先 pop 掉 `no_proxy`（profile 会往里追加 `[::1]`，httpx 直接抛
-`Invalid port: ':1]'`）；`VLLM_USE_FLASHINFER_SAMPLER=0`，否则 FlashInfer 采样器
-JIT 会 `CreateProcess` 失败（这个 shell 里没有 `_env.ps1` 加的 CUDA 工具链 PATH）。
-NCCL 用 `VLLM_NCCL_SO_PATH=C:\nccl-windows\install\bin\nccl.dll`，日志里会出现
+```text
+9 个互不相同的 ~1000 token prompt：
+  GPU_to_CPU 累计 547,356,672 bytes
+  回放 prompt 0 之后：
+  CPU_to_GPU 累计  68,419,584 bytes   ← prompt 0 的 KV 从 host tier 装回 GPU
+```
+
+所以端到端 **store 和 load 两条路径都通**，TP=2、两张 CMP 170HX、Windows 上成立。
+
+留一条给调参的结论：**host tier 必须大于你期望复用的工作集**，否则 LRU 会先把
+你想命中的那些 chunk 淘汰掉 —— 指标上表现为「一直在存，从来不读」。
+
+顺带记两个观察，都还没定性：
+
+- 有 0 字节的 `vllm_offload_<engine-id>.mmap` 残留（那一轮正常 store 了 56 MB），
+  说明「赢了 O_EXCL 但没走到 ftruncate」这个窗口被踩过；不影响功能，下次启动会 sweep；
+- `kv_offload_cpu_cache_usage_perc` 存了 56 MB 后仍是 0.0。看代码
+  `num_used = allocated - free - evictable`，存完的 chunk 归入 evictable，0 是指标定义。
+
+启动这套环境踩的三个非代码坑也记一下：从脚本里起 `api_server` 要先 pop 掉 `no_proxy`
+（profile 会追加 `[::1]`，httpx 抛 `Invalid port: ':1]'`）；`VLLM_USE_FLASHINFER_SAMPLER=0`，
+否则 FlashInfer 采样器 JIT 的 `CreateProcess` 会失败；NCCL 走
+`VLLM_NCCL_SO_PATH=C:\nccl-windows\install\bin\nccl.dll`，日志里应出现
 `Using ['PYNCCL'] all-reduce backends`。
