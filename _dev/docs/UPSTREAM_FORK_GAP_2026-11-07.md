@@ -697,3 +697,51 @@ QSA 那 17 条也在基线（`f9efbcd8c1`，QSA 移植之前）复现：**17 fai
 结论：**四项已落地批次的结论不变**，只是当时的原始数字要用上表替换。
 `site-packages\vllm` 这个旧副本本身建议清掉（重装 editable 或删目录），否则从
 子目录跑任何脚本都会拿到旧代码；这件事没有替你做，因为它动的是你本机的环境。
+
+### B10. 端到端跑一次 TP=2 + host KV tier
+
+单测之外唯一能证明「这批改动在这台机器上真的能跑」的办法，是起一个真服务。
+用的是 `facebook/opt-125m`（本机缓存里唯一能补全的小模型，45 s 下完），
+两张 CMP 170HX（`CUDA_VISIBLE_DEVICES=1,2`），`--tensor-parallel-size 2`，
+`OffloadingConnector` + `cpu_bytes_to_use=512MB`，`--enforce-eager`。
+
+#### B10.1 成功验证的部分
+
+```text
+[shared_offload_region] Reclaimed stale offload region ...          ← 上次被 kill 留下的文件被扫掉
+[shared_offload_region] Created mmap file ... (0.54 GB)             ← TP1 抢到 creator
+[shared_offload_region] Opened existing mmap file ...               ← TP0 作为 joiner 接上
+[gpu_worker] Skipping mmap host registration on Windows ...
+kv_offload_total_bytes_total{transfer_type="GPU_to_CPU"} 5.66e+07   ← 8 个请求存了 56 MB
+kv_offload_store_size_count 16
+```
+
+- **跨进程共用一块区域成立**（这才是 B4.1 最担心的那件事），而且第二次运行时
+  creator 变成了 TP1、TP0 当 joiner —— 两个方向都能工作；
+- GPU→CPU 的 store 路径通，`cudaMemcpyAsync` 到 mmap 区域没有报错；
+- 上一轮被强杀留下的 535 MB 区域文件被下一次启动扫掉了（`Reclaimed stale ...`），
+  这正是为 Windows 不能 unlink 映射文件而加的那套逻辑。
+
+#### B10.2 没有验证到的部分
+
+`CPU_to_GPU` 一直是 0 —— 重放完全相同的 prompt 也没有触发 host tier 回填。
+这一版没有 `/reset_prefix_cache` 路由（`/metrics` 里只有 9 次 lookup、0 次 load），
+而 256 个 GPU block 的压力还不足以把第一个 prompt 挤出 prefix cache。所以
+**load/promotion 路径这次只有单测覆盖**（`offloading_connector/test_scheduler.py`
+316 条），没有端到端信号。
+
+顺带记录两个观察，都还没定性：
+
+- 有一个 0 字节的 `vllm_offload_<same-engine-id>.mmap` 残留，而那一轮是正常 store 了
+  56 MB 的。0 字节说明「赢了 O_EXCL 但没走到 ftruncate」这个窗口被踩过，但同一轮又
+  确实在往映射里写 —— 两种现象对不上，暂时只能记下来，下次启动会被 sweep 掉，不影响功能；
+- `kv_offload_cpu_cache_usage_perc` 在存了 56 MB 之后仍然是 0.0。看代码，
+  `num_used = allocated - free - evictable`，存完的 chunk 计入 evictable，所以 0 是
+  这个指标的定义，不是 bug。
+
+启动这套环境还踩了两个非代码的坑，记在这里免得重复：`vllm ... api_server` 从脚本里
+启动时要先 pop 掉 `no_proxy`（profile 会往里追加 `[::1]`，httpx 直接抛
+`Invalid port: ':1]'`）；`VLLM_USE_FLASHINFER_SAMPLER=0`，否则 FlashInfer 采样器
+JIT 会 `CreateProcess` 失败（这个 shell 里没有 `_env.ps1` 加的 CUDA 工具链 PATH）。
+NCCL 用 `VLLM_NCCL_SO_PATH=C:\nccl-windows\install\bin\nccl.dll`，日志里会出现
+`Using ['PYNCCL'] all-reduce backends`。
