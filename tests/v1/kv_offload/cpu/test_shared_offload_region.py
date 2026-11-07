@@ -8,6 +8,7 @@ import errno
 import mmap
 import os
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -254,6 +255,27 @@ def _mp_barrier_construct_and_hold(
 def iid():
     """Fresh instance ID for each test."""
     return str(uuid.uuid4())
+
+
+@pytest.mark.skipif(not _IS_WINDOWS, reason="pagefile-backed sections are Windows-only")
+def test_win_section_backing_shares_writes(iid, monkeypatch):
+    """Opting into a named section keeps the create/join and sharing contract
+    of the file path, without a file to leave behind."""
+    monkeypatch.setenv("VLLM_KV_OFFLOAD_WIN_SECTION", "1")
+
+    first = _make_region(iid)
+    first.base_tensor[0] = 42
+    second = _make_region(iid, rank=1)
+    try:
+        assert first._creator is True, "the first worker must win the section"
+        assert second._creator is False, "the second worker must join it"
+        assert isinstance(second.mmap_obj, region_module._WinSection)
+        assert int(second.base_tensor[0]) == 42, "writes must be shared"
+        assert not os.path.exists(f"{tempfile.gettempdir()}/vllm_offload_{iid}.mmap")
+    finally:
+        first.cleanup()
+        assert int(second.base_tensor[0]) == 42, "mapping outlives its creator"
+        second.cleanup()
 
 
 # ---------------------------------------------------------------------------

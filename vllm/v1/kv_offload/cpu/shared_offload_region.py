@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from typing import Any
 
 import numpy as np
 import torch
@@ -27,6 +28,84 @@ _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
 # under the temp directory mapped through its handle, and its name can only be
 # removed once the mapping is closed (Windows refuses to delete a mapped file).
 _IS_WINDOWS = sys.platform == "win32"
+
+# Opt-in: back the region with a pagefile-backed named section instead of a file
+# under the temp directory. A section is RAM-backed (no disk I/O when the
+# region exceeds RAM) and the kernel frees it once every worker closes it, but
+# Windows charges its whole size against the commit limit, so it fails with
+# ERROR_COMMITMENT_LIMIT when the pagefile cannot cover it. The file path makes
+# no such demand, which is why it stays the default.
+_WIN_SECTION_ENV = "VLLM_KV_OFFLOAD_WIN_SECTION"
+
+_ERROR_ALREADY_EXISTS = 183
+_ERROR_COMMITMENT_LIMIT = 1455
+
+
+def _use_win_section() -> bool:
+    return _IS_WINDOWS and os.environ.get(_WIN_SECTION_ENV) == "1"
+
+
+if _IS_WINDOWS:
+    import ctypes.wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateFileMappingW.restype = ctypes.wintypes.HANDLE
+    _kernel32.CreateFileMappingW.argtypes = [
+        ctypes.wintypes.HANDLE,
+        ctypes.wintypes.LPVOID,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.LPCWSTR,
+    ]
+    _kernel32.MapViewOfFile.restype = ctypes.c_void_p
+    _kernel32.MapViewOfFile.argtypes = [
+        ctypes.wintypes.HANDLE,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.DWORD,
+        ctypes.c_size_t,
+    ]
+    _kernel32.UnmapViewOfFile.restype = ctypes.wintypes.BOOL
+    _kernel32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+    _kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+
+    _INVALID_HANDLE_VALUE = ctypes.wintypes.HANDLE(-1).value
+    _PAGE_READWRITE = 0x04
+    _FILE_MAP_ALL_ACCESS = 0x000F001F
+
+
+class _WinSection:
+    """A pagefile-backed named section mapped into this process.
+
+    Offers the two things the region needs from an mmap: a buffer view and
+    ``close()``. It must also release the section handle, and the kernel frees
+    the section once every worker has closed both.
+    """
+
+    def __init__(self, handle: int, address: int, size: int, name: str) -> None:
+        self.name = name
+        self.handle = handle
+        self.address = address
+        self.size = size
+        self._array = (ctypes.c_char * size).from_address(address)
+        self._closed = False
+
+    def buffer(self) -> memoryview:
+        return memoryview(self._array)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        _kernel32.UnmapViewOfFile(ctypes.c_void_p(self.address))
+        _kernel32.CloseHandle(ctypes.c_void_p(self.handle))
+
+
+def _as_buffer(obj: object) -> Any:
+    """The buffer view of whichever backing this region uses."""
+    return obj.buffer() if isinstance(obj, _WinSection) else obj
 
 
 def _region_path(engine_id: str) -> str:
@@ -100,7 +179,7 @@ def _fallback_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> N
     # Touch one byte per page via a read-modify-write so existing bytes are
     # preserved — a peer worker may have already written KV data into this
     # shared mmap by the time we run on a kernel without MADV_POPULATE_WRITE.
-    arr = np.frombuffer(mmap_obj, dtype=np.uint8)
+    arr = np.frombuffer(_as_buffer(mmap_obj), dtype=np.uint8)
     arr[offset : offset + length : mmap.PAGESIZE] |= 0
 
 
@@ -167,7 +246,11 @@ class SharedOffloadRegion:
         self.total_size_bytes = self.num_chunks * self._row_stride
 
         self.mmap_path = _region_path(engine_id)
-        self._creator = False  # set True only if this worker creates the file
+        # A file mmap on the POSIX and file-backed Windows paths, a
+        # pagefile-backed section on the opt-in Windows one.
+        self.mmap_obj: Any = None
+        self.fd: Any = None
+        self._creator = False  # set True only if this worker creates the region
         self.rank = rank
         if rank is not None:
             # byte offset to this worker's first slot within each chunk row
@@ -175,54 +258,56 @@ class SharedOffloadRegion:
             # exclusive upper bound for this worker's area within each row
             self._worker_area_end = (rank + 1) * cpu_page_size
         try:
-            if _IS_WINDOWS:
-                # A previous run that could not unlink a mapped file leaves it
-                # behind; a fresh region must not join that stale mapping. The
-                # unlink fails harmlessly while another process still maps it.
-                _unlink_quietly(self.mmap_path)
-            try:
-                self.fd: int | None = os.open(
-                    self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
-                )
-            except FileExistsError:
-                # Joiner path — another worker won O_EXCL. Reopen and wait
-                # for the file to reach expected size.
-                self.fd = os.open(self.mmap_path, os.O_RDWR)
-                _wait_for_file_size(self.fd, self.total_size_bytes)
-                logger.info("Opened existing mmap file %s", self.mmap_path)
+            if _use_win_section():
+                self.fd = None
+                self._open_win_section(engine_id, creator_memory_check)
             else:
-                # Creator path. We won O_EXCL, so we own the file: any
-                # failure here must clean up so concurrent joiners don't
-                # land on a 0-byte stub and spin in _wait_for_file_size
-                # for the full 30 s timeout.
-                self._creator = True
-                _sweep_stale_regions(self.mmap_path)
-                if creator_memory_check is not None:
-                    creator_memory_check(self.total_size_bytes)
-                check_shm_free_space(
-                    self.total_size_bytes,
-                    shm_path=os.path.dirname(self.mmap_path),
-                    allocation_name="CPU KV offload shared region",
-                )
-                os.ftruncate(self.fd, self.total_size_bytes)
-                logger.info(
-                    "Created mmap file %s (%.2f GB)",
-                    self.mmap_path,
-                    self.total_size_bytes / 1e9,
-                )
+                if _IS_WINDOWS:
+                    # A previous run that could not unlink a mapped file leaves it
+                    # behind; a fresh region must not join that stale mapping. The
+                    # unlink fails harmlessly while another process still maps it.
+                    _unlink_quietly(self.mmap_path)
+                try:
+                    self.fd = os.open(
+                        self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
+                    )
+                except FileExistsError:
+                    # Joiner path — another worker won O_EXCL. Reopen and wait
+                    # for the file to reach expected size.
+                    self.fd = os.open(self.mmap_path, os.O_RDWR)
+                    _wait_for_file_size(self.fd, self.total_size_bytes)
+                    logger.info("Opened existing mmap file %s", self.mmap_path)
+                else:
+                    # Creator path. We won O_EXCL, so we own the file: any
+                    # failure here must clean up so concurrent joiners don't
+                    # land on a 0-byte stub and spin in _wait_for_file_size
+                    # for the full 30 s timeout.
+                    self._creator = True
+                    _sweep_stale_regions(self.mmap_path)
+                    if creator_memory_check is not None:
+                        creator_memory_check(self.total_size_bytes)
+                    check_shm_free_space(
+                        self.total_size_bytes,
+                        shm_path=os.path.dirname(self.mmap_path),
+                        allocation_name="CPU KV offload shared region",
+                    )
+                    os.ftruncate(self.fd, self.total_size_bytes)
+                    logger.info(
+                        "Created mmap file %s (%.2f GB)",
+                        self.mmap_path,
+                        self.total_size_bytes / 1e9,
+                    )
 
-            if _IS_WINDOWS:
-                self.mmap_obj: mmap.mmap | None = mmap.mmap(
-                    self.fd, self.total_size_bytes
-                )
-            else:
-                # POSIX-only; mypy on Windows sees an mmap without these.
-                self.mmap_obj = mmap.mmap(  # type: ignore[call-arg]
-                    self.fd,
-                    self.total_size_bytes,
-                    flags=mmap.MAP_SHARED,  # type: ignore[attr-defined]
-                    prot=mmap.PROT_READ | mmap.PROT_WRITE,  # type: ignore[attr-defined]
-                )
+                if _IS_WINDOWS:
+                    self.mmap_obj = mmap.mmap(self.fd, self.total_size_bytes)
+                else:
+                    # POSIX-only; mypy on Windows sees an mmap without these.
+                    self.mmap_obj = mmap.mmap(  # type: ignore[call-arg]
+                        self.fd,
+                        self.total_size_bytes,
+                        flags=mmap.MAP_SHARED,  # type: ignore[attr-defined]
+                        prot=mmap.PROT_READ | mmap.PROT_WRITE,  # type: ignore[attr-defined]
+                    )
 
             if populate_only_on_creator and self._creator:
                 populate_write_fn = _get_populate_write_fn(self.mmap_obj)
@@ -278,7 +363,7 @@ class SharedOffloadRegion:
                     self._creator = False
                     logger.info("Unlinked mmap file %s", self.mmap_path)
 
-        self._base = torch.frombuffer(memoryview(self.mmap_obj), dtype=torch.int8)
+        self._base = torch.frombuffer(_as_buffer(self.mmap_obj), dtype=torch.int8)
         self._views: list[torch.Tensor] = []
         self._canonical_offset = 0
         self.is_pinned: bool = False
@@ -319,6 +404,59 @@ class SharedOffloadRegion:
             logger.debug(
                 "MADV_POPULATE_WRITE entire region: %.3f s", time.perf_counter() - _t0
             )
+
+    def _open_win_section(
+        self,
+        engine_id: str,
+        creator_memory_check: Callable[[int], None] | None,
+    ) -> None:
+        """Create or join the pagefile-backed section and map it.
+
+        ``CreateFileMappingW`` reports ERROR_ALREADY_EXISTS after returning a
+        handle to a section another worker created, which is this platform's
+        equivalent of POSIX's O_EXCL election: no wait loop and no stale file.
+        """
+        size = self.total_size_bytes
+        name = f"vllm_offload_{engine_id}"
+        # CreateFileMappingW only sets ERROR_ALREADY_EXISTS when it opens an
+        # existing section; clear the thread's last error first so a stale value
+        # cannot make a fresh creator look like a joiner.
+        ctypes.set_last_error(0)
+        handle = _kernel32.CreateFileMappingW(
+            _INVALID_HANDLE_VALUE,
+            None,
+            _PAGE_READWRITE,
+            size >> 32,
+            size & 0xFFFFFFFF,
+            name,
+        )
+        if not handle:
+            err = ctypes.get_last_error()
+            if err == _ERROR_COMMITMENT_LIMIT:
+                raise RuntimeError(
+                    f"Cannot back the {size / 1e9:.2f} GB CPU KV offload region "
+                    "with a pagefile-backed section: the pagefile cannot cover "
+                    f"it (error {err}). Enlarge the pagefile, or unset "
+                    f"{_WIN_SECTION_ENV} to use a file-backed region instead."
+                )
+            raise OSError(err, f"CreateFileMappingW({name}) failed")
+        # ERROR_ALREADY_EXISTS means this handle adopted a section another worker
+        # created, so its absence is what makes us the creator.
+        created = ctypes.get_last_error() != _ERROR_ALREADY_EXISTS
+        address = _kernel32.MapViewOfFile(handle, _FILE_MAP_ALL_ACCESS, 0, 0, size)
+        if not address:
+            err = ctypes.get_last_error()
+            _kernel32.CloseHandle(ctypes.c_void_p(handle))
+            raise OSError(err, f"MapViewOfFile({name}) failed")
+
+        self.mmap_obj = _WinSection(handle, address, size, name)
+        self._creator = created
+        if created:
+            if creator_memory_check is not None:
+                creator_memory_check(size)
+            logger.info("Created shared memory section %s (%.2f GB)", name, size / 1e9)
+        else:
+            logger.info("Opened existing shared memory section %s", name)
 
     @property
     def base_tensor(self) -> torch.Tensor:
@@ -461,7 +599,11 @@ class SharedOffloadRegion:
             except Exception:
                 logger.warning("Failed to close fd %s", self.fd, exc_info=True)
             self.fd = None
-        if self._creator and getattr(self, "mmap_path", None):
+        if (
+            self._creator
+            and not _use_win_section()
+            and getattr(self, "mmap_path", None)
+        ):
             try:
                 os.unlink(self.mmap_path)
                 logger.info("Removed mmap file %s", self.mmap_path)
