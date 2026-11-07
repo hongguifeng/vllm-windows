@@ -304,27 +304,27 @@ git log --no-merges --format='%h|%ad|%an|%s' --date=short flash-next-win..origin
 
 ---
 
-# 附录 A：合并清单（一页表）
+## 附录 A：合并清单（一页表）
 
 「成本」列：**CLEAN** = 当前工作区 `git apply --check` 通过；**小重切** = 1–20 行偏差；
 **重切** = 多文件、要逐块核对。收益里标「推断」的是我的判断而非上游实测数字。
 
-## A1. T0：直接命中我们的硬件 / 模型 / 权重格式（10 条）
+### A1. T0：直接命中我们的硬件 / 模型 / 权重格式（10 条）
 
 | # | commit | PR | 内容 | 收益 | 成本 |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `bc3ddb198a` | #60602 | Qwen4Exp 的 QSA 主 KV 在 sm_80/sm_86 上支持 fp8 e4m3：我们树上 `IS_FP8` 分支直接 `keys.to(query.dtype)`，依赖 Triton 的 fp8 指针类型，sm_89 以下没有 → sm_80 上 fp8 QSA KV 实际上走不通。这条改成按位解码，并加 A100 专用 128-wide tile | **容量**：fp8 QSA KV 在 sm_80 上才真正成立，该组 KV 体积减半、262K 上下文的 KV 池约 ×2（推断，精度需实测） | 小重切（`ops/qsa.py`、`qsa.py`，我们没动过这两个文件） |
+| 1 | `bc3ddb198a` | #60602 | Qwen4Exp 的 QSA 主 KV 在 sm_80/sm_86 上改成「缓存保持 uint8、kernel 按位解码」，并加 A100 专用 128-wide tile | **性能**（不是可用性）：实测基线在 sm_80 上 fp8 路径**本来就是通的**，所以这条不是开关；上游给的理由是 fused writer 在 sm_89 以下收不了 fp8 指针，另外 A100 上宽 tile 更快。对我们还多一层价值：以后要拿 fused QSA prepare 时不会卡在 sm_80 | **已落地**（只取两个自洽 hunk，第三个依赖我们还没有的 fused prepare） |
 | 2 | `a2be4d3cc7` | #58961 | QSA key view 持有的 profiling KV 缓存及时释放 | **容量**：启动/profiling 不再白占一份 KV | CLEAN |
-| 3 | `4f52fa35ef` | #59990 | PLE embedding 识别 INC/AutoRound 的 `extra_config` 排除项，走未量化分支 | **可加载性**：AutoRound/INC 版 Flash-Next 不再 `NotImplementedError`；我们正好跑这个组合 | 小重切 |
+| 3 | `4f52fa35ef` | #59990 | PLE embedding 识别 INC/AutoRound 的 `extra_config` 排除项 | 我们要的效果**已经在树上**（`nvidia/ngram_embedding.py` 里 `isinstance(quant_config, INCConfig)` 直接走未量化，来自 254c2ff5db）。上游那版多一步 `config_parser.resolve(...).quantized`，只在 INC 明确量化 PLE 时才不同 | 无需动作 |
 | 4 | `ac28877f0e` | #60945 | adaptive block verification 的 lookahead 越界读修复 | **正确性**：我们自写的 `adaptive_k.py` 走同一条路 | CLEAN |
-| 5 | `6491f481a7` | #58430 | profiling 期间用 `max_split_size` 抑制分配器碎片 | **容量**：碎片吃掉的显存直接回到 KV 池（与我们 `_scoped_allocator_max_split` 同一问题域） | 小重切（`gpu_worker.py` 我们改了 79 行） |
-| 6 | `d5051abaf1` | #58368 | MTP 下恢复 prompt-tail 前缀缓存命中（实为 2 行） | **延迟**：多轮/续写场景尾部命中；也是撤掉我们 `drop_eagle_checkpoint_block` 本地 hack 的前提 | 小重切 |
+| 5 | `6491f481a7` | #58430 | profiling 期间用 `max_split_size` 抑制分配器碎片 | 代码**已在树上**（`_scoped_allocator_max_split`，20 MiB，两个 profiling 点都用了）；这条只带来上游的回归测试，18 项全过 | 已落地（只取了测试） |
+| 6 | `d5051abaf1` | #58368 | MTP 下恢复 prompt-tail 前缀缓存命中（`use_eagle` → `drop_eagle_checkpoint_block`） | **已经在树上**：我们的 `f1ad606eb9`（10-05）改了同一行、内容一致，cherry-pick 是空补丁。上游多一个回归测试 `test_mamba_prefix_cache_drops_hash_block`，值得单独补 | 无需动作（测试可选） |
 | 7 | `6fa67afed9` | #59759 | prefill checkpoint 步骤回收陈旧的 mamba spec block | **正确性 + 容量** | CLEAN |
 | 8 | `79468c20ef` | #51565 | GDN stateless first-chunk 归类修正 | **正确性**：GDN prefill 元数据首个 chunk | CLEAN |
 | 9 | `e161a0798c` | #60269 | 降低 free KV cache 队列开销 | **CPU**：每步调度线程开销 | CLEAN |
-| 10 | `19b0efce30` | #61724 | 跳过 sliding-window block table 的空 head | **CPU/带宽**：每步 block table 拷贝与 kernel 入参 | 重切（6 文件） |
+| 10 | `19b0efce30` | #61724 | 跳过 sliding-window block table 的空 head | **CPU/带宽**：每步 block table 拷贝与 kernel 入参 | **留待专门重切**：4 个文件各 1 个冲突 hunk（导入表 + `pop_blocks_for_free`），动的是 KV core，不宜顺手改 |
 
-## A2. T1：KV offload / host tier（我们当前主线，改的就是我们在改的文件）
+### A2. T1：KV offload / host tier（我们当前主线，改的就是我们在改的文件）
 
 | 组 | commits | 内容 | 收益 | 成本 |
 | --- | --- | --- | --- | --- |
@@ -334,7 +334,7 @@ git log --no-merges --format='%h|%ad|%an|%s' --date=short flash-next-win..origin
 | pin / 共享内存 | `2bea22002d` #58497（CLEAN）、`5341b5ba7d` #59544、`483e0c24c7` #59545、`21f4b6dc84` #59546 | 用 worker rank 选共享槽位、只 pin 自己的槽位、pre-fault 分摊到多 worker、region 拆成多个 shm 文件 | **正确性 + 启动时间**：TP≥2 时槽位选错是必踩项；大 region 预填充不再串行 | 一条 CLEAN，三条重切 |
 | 单点（全 CLEAN） | `1757f6720c` #61390、`503e4e16ad` #63126、`8c6e770a1c` #63655、`18f8f96025` #59862 | 已发布的 fs block 视为已存、异步 lookup 迭代器异常、对象键按 `blocks_per_chunk` 命名、cache reset 释放 pending pin | **正确性**：边界条件 | 全部 CLEAN |
 
-## A3. T1：hybrid Mamba / GDN 前缀缓存
+### A3. T1：hybrid Mamba / GDN 前缀缓存
 
 | 顺序 | commit | 内容 | 收益 | 成本 |
 | --- | --- | --- | --- | --- |
@@ -356,7 +356,7 @@ git log --no-merges --format='%h|%ad|%an|%s' --date=short flash-next-win..origin
 | `10cc2f6ae2` #55504 | GDN spec decode 的 query 宽度加上界 | **正确性/稳定性** |
 | `3dc6def360` #53036 | adaptive verification 的 varlen Mamba2 decode | **延迟**：自适应验证路径 |
 
-## A4. T1：spec decode / DFlash / MTP
+### A4. T1：spec decode / DFlash / MTP
 
 | commit | 内容 | 收益 | 成本 |
 | --- | --- | --- | --- |
@@ -370,7 +370,7 @@ git log --no-merges --format='%h|%ad|%an|%s' --date=short flash-next-win..origin
 | `c4d424c2e2` #56448 | DFlash/DSpark profiling query batch 加上界 | **稳定性**：启动 OOM | 小重切 |
 | `d2983f2f16` #56734 | dummy draft step 不通过过期 block-table 行写 KV | **正确性** | 小重切 |
 
-## A5. T1：其它单点
+### A5. T1：其它单点
 
 | commit | 内容 | 收益 | 成本 |
 | --- | --- | --- | --- |
@@ -379,7 +379,7 @@ git log --no-merges --format='%h|%ad|%an|%s' --date=short flash-next-win..origin
 | `9b29370524` #58950 | 8-bit 非对称 GPTQ MoE 的 w13 zero-point 分片 | **正确性** | 小重切 |
 | `e5fce7b56b` #57421 | Marlin / Humming 共享 persistent workspace | **容量**：少一份 workspace | 小重切 |
 
-## A6. Windows 层（按文件比，不按 commit 走）
+### A6. Windows 层（按文件比，不按 commit 走）
 
 | 目标 | 上游来源 | 内容 | 收益 | 成本 |
 | --- | --- | --- | --- | --- |
@@ -389,7 +389,7 @@ git log --no-merges --format='%h|%ad|%an|%s' --date=short flash-next-win..origin
 | `vllm/v1/worker/gpu_worker.py` / `vllm/utils/system_utils.py` / `vllm/compilation/compiler_interface.py` | v0.33.0 | Windows 显存查询 / 编译缓存（+98 / +114 / +111 行） | **启动速度 + 容量** | 中 |
 | `fix_cutlass_msvc.py` / `requirements/windows.txt` | v0.33.0 | 只差 arm64 的 `tensor_fill.h` 修 + `triton-windows` 版本钉 | 基本已对齐，**不用动** | — |
 
-## A7. 明确不合
+### A7. 明确不合
 
 | 内容 | 理由 |
 | --- | --- |
@@ -399,7 +399,7 @@ git log --no-merges --format='%h|%ad|%an|%s' --date=short flash-next-win..origin
 | 模型专属（GLM-5.3 / Kimi-K3 / DeepSeek-V4 / MiniMax-M3 / Nemotron / Granite…） | 约 120 条，我们不跑这些模型 |
 | 整包 merge `origin/main` 或 `origin/vllm-for-windows` | 38 / 82 个冲突文件，且 vfw 会删掉我们改过的文件 |
 
-## A8. 建议批次
+### A8. 建议批次
 
 | 批次 | 内容 | 条数 | 预期 |
 | --- | --- | --- | --- |
@@ -409,3 +409,99 @@ git log --no-merges --format='%h|%ad|%an|%s' --date=short flash-next-win..origin
 | 第 4 批 | A2 的恢复与重启组 + 供给与背压组 | 8 | 续写/异常路径 |
 | 第 5 批 | A3 的 1→7 顺序链 | 7 | hybrid 前缀缓存正确性 |
 | 第 6 批 | A4 / A5 按性能目标挑 | 5–8 | 延迟与容量 |
+
+---
+
+## 附录 B：执行记录（2026-11-07）
+
+### B1. 已落地的 7 个 commit
+
+起点 `b36a734184`，全部逐条 cherry-pick（保留上游原提交信息 + `(cherry picked from …)`），
+或手工移植并在信息里说明差异。
+
+| commit | 来源 | 结果 |
+| --- | --- | --- |
+| `da38ccd043` | `e161a0798c` #60269 | 直接 cherry-pick，无冲突 |
+| `f9efbcd8c1` | `79468c20ef` #51565 | 直接 cherry-pick，带新测试文件 |
+| `8e2bb6ab8f` | `6fa67afed9` #59759 | 直接 cherry-pick |
+| `1ef69e45f5` | `a2be4d3cc7` #58961 | 直接 cherry-pick |
+| `945a9e28f5` | `ac28877f0e` #60945 | 直接 cherry-pick |
+| `c20c5337e8` | `bc3ddb198a` #60602 | **手工**：`ops/qsa.py` 整段应用，`qsa.py` 只取两个 hunk（第三个依赖我们没有的 fused QSA prepare） |
+| `116cdf9edc` | `6491f481a7` #58430 | 代码已在树上，实际只落了上游的回归测试 |
+
+### B2. 验证（全部在 CMP 170HX / sm_80 上跑）
+
+| 测试 | 结果 |
+| --- | --- |
+| `tests/v1/attention/test_gdn_metadata_builder.py` | **15 passed** |
+| `tests/v1/core/test_kv_cache_utils.py` + `test_single_type_kv_cache_manager.py` | **175 passed / 1 failed**，失败项与基线一致 |
+| `tests/models/qwen4_exp/test_qsa_reference.py`（GPU 1） | **72 passed / 1 failed**，失败项与基线一致 |
+| `tests/v1/worker/test_gpu_worker.py` | **18 passed**（含新增的 allocator 回归测试） |
+
+基线对照用「`git reset --hard` 到 `b36a734184` 跑同一批用例 → 恢复」做的：那 1 + 1 个失败在
+基线上一模一样，分别是缺外部文件（`test_qsa_unfused_cache_update_ignores_padded_qk`）和
+`test_get_kv_cache_config_mamba_hybrid_sharing_pp_group_count_bump`，与本次移植无关。
+
+### B3. 两个纠正（推翻了附录 A 的原始判断）
+
+1. **`bc3ddb198a` 不是「打开 fp8 QSA KV 的开关」。** 基线在 sm_80 上跑
+   `test_qsa_sparse_paged_attention_correctness` 的 14 个参数（含两个 fp8）**全过** ——
+   说明 `view(torch.float8_e4m3fn)` 这条路在我们的卡上一直是通的。上游改 byte-decode 是为了
+   fused writer 不在 sm_89 以下收 fp8 指针，以及 A100 上宽 tile 更快。所以它的收益是
+   **性能 + 为将来的 fused prepare 铺路**，不是容量翻倍。
+2. **T0 的 10 条里有 3 条我们自己已经做过**：`4f52fa35ef`（INC 分支，254c2ff5db 带入）、
+   `6491f481a7`（`_scoped_allocator_max_split`）、`d5051abaf1`（`f1ad606eb9`，同一行
+   一字不差）。改成重切之前先查重，能省掉三分之一的活。
+
+### B4. 下一步（按优先级）
+
+1. `19b0efce30`（SW block table 空 head）—— 已确认 4 个文件各 1 个冲突 hunk，需要单独一次
+   重切，动 `pop_blocks_for_free` 前先读 `SingleTypeKVCacheManager` 的调用链。
+2. `d5051abaf1` 的上游回归测试 `test_mamba_prefix_cache_drops_hash_block` —— 代码已有，缺测试；
+   注意它用到 `_manager(..., eagle_group=...)`，我们那份测试文件里的 helper 签名可能不同。
+3. 附录 A6 第一行 `shared_offload_region.py`：已读完，结论见下。
+
+#### B4.1 关于 Windows 共享区（A6 第一行）的结论
+
+原计划「整文件替换」不成立：我们的 461 行 vs 上游 561 行，diff 是 283 插入 / 183 删除，
+其中大部分是上游 10-21 → 11-04 对这块的重构（多 shm 分片 #59546、按 worker pin #59544、
+`populate_shard` 取代 `populate_only_on_creator`），**不是纯 Windows 增量**。
+
+真正值得摘的是上游的 Windows 分支，它只有一个入口：
+
+```python
+def _open_windows_section(self, creator_memory_check):
+    self.mmap_obj, self._creator = _win_open_section(self.mmap_path, self.total_size_bytes)
+    if self._creator:
+        if creator_memory_check is not None:
+            creator_memory_check(self.total_size_bytes)
+```
+
+配合 `mmap_path = f"vllm_offload_{engine_id}"`（section 名而非路径）、`_win_open_section`
+里的 `_winapi.CreateFileMapping` 与 1455 诊断，以及「section 不需要 unlink」这一条，
+就可以把我们的 `_sweep_stale_regions` / `O_EXCL` / `_wait_for_file_size` 三个 Windows 专用
+hack 全部拿掉。
+
+**但这是语义变化，不只是清理**：我们现在的区域是 temp 目录里的**文件**（占磁盘，页缓存
+参与），上游是 **pagefile-backed section**（占 commit）。两者在 Windows 上的容量与故障模型
+完全不同，换掉以后 `_dev/docs/KV_TIER_AB_2026-11-06.md` 的结论需要重测。
+
+顺带一个基线事实：`tests/v1/kv_offload/cpu/test_shared_offload_region.py` 在当前树上就是
+**14 failed / 35 passed / 2 skipped**（133 s），失败的集中在 `madvise` 选择、`ftruncate`
+清理、`barrier` 后 unlink、mp+sigkill 这些**纯 Linux 语义**的用例上。也就是说这个测试文件
+还没有为 Windows 做分叉，改共享区之前要先把这批用例的 Windows 期望补上。
+
+### B5. 本机跑测试的两个坑（会让测试假失败）
+
+1. **`no_proxy` 里的 `[::1]` 会让 httpx 抛 `Invalid port: ':1]'`。** 任何要解析 HF 仓库的
+   用例都会因此报 `Invalid repository ID or local directory specified`。解决办法是在
+   `vllm`/`httpx` 导入前把 `no_proxy` / `NO_PROXY` 去掉 —— 见 `_dev/_scratch/run_test.py`。
+   另外在 pwsh 里 `$env:X=...` 不会传到子进程，所以 `CUDA_VISIBLE_DEVICES` 也要在脚本里设。
+2. **GPU 0 是 3090（24 GB），跑不了 fp8 QSA 用例**（要 3.12 GiB 连续 + 21.9 GiB 存量）。
+   `test_qsa_reference.py` 在 GPU 0 上会有 3 个 OOM 失败，换到 GPU 1（CMP 170HX, 64 GB）
+   就只剩 1 个环境失败。用例默认吃 `cuda:0`，必须显式换卡。
+
+```powershell
+# 推荐用法
+.venv-flashnext\Scripts\python.exe _dev\_scratch\run_test.py --gpu 1 tests/models/qwen4_exp/test_qsa_reference.py
+```
