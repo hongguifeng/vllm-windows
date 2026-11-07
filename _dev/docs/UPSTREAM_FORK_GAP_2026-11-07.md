@@ -328,10 +328,10 @@ git log --no-merges --format='%h|%ad|%an|%s' --date=short flash-next-win..origin
 
 | 组 | commits | 内容 | 收益 | 成本 |
 | --- | --- | --- | --- | --- |
-| 事件元数据 | `70fc359d25` #57453、`6af9fc27fc` #59855、`550c1cbb8b` #59703 | 批量转换和占位事件里 offload 元数据 / group 分类被丢掉 | **正确性**：tier 侧的指标与命中判定不再失真 | 三条重切 |
+| 事件元数据 | `70fc359d25` #57453、`6af9fc27fc` #59855、`550c1cbb8b` #59703 | 批量转换和占位事件里 offload 元数据 / group 分类被丢掉 | **正确性**：tier 侧的指标与命中判定不再失真 | **三条已处理**：`70fc359d25` 树上已有；另两条已落地 |
 | 恢复与重启 | `921ed7fa11` #60810、`a64fc94081` #60574、`6f51433838` #63010（CLEAN）、`14aefcd4f9` #62929 | resume 后 block table 没重置、同 step 的新 load 被覆盖、store cursor 不复位、cache reset 后 promotion 提前放行 | **正确性**：会话续写/重启不串味 —— 我们的 tier 正在做续写 | 一条 CLEAN，三条重切 |
 | 供给与背压 | `2b1f75c80f` #61780、`02653fa22c` #59140、`e113018f50` #61050、`1d3f05aadb` #63652 | 二层 store 失败当背压、按比例丢弃算错、LRU 批量 store 丢运行中前缀、把滑窗块当有效块存 | **稳定性**：写盘/写二层失败时不至于雪崩或丢请求前缀 | 四条重切 |
-| pin / 共享内存 | `2bea22002d` #58497（CLEAN）、`5341b5ba7d` #59544、`483e0c24c7` #59545、`21f4b6dc84` #59546 | 用 worker rank 选共享槽位、只 pin 自己的槽位、pre-fault 分摊到多 worker、region 拆成多个 shm 文件 | **正确性 + 启动时间**：TP≥2 时槽位选错是必踩项；大 region 预填充不再串行 | 一条 CLEAN，三条重切 |
+| pin / 共享内存 | `2bea22002d` #58497（CLEAN）、`5341b5ba7d` #59544、`483e0c24c7` #59545、`21f4b6dc84` #59546 | 用 worker rank 选共享槽位、只 pin 自己的槽位、pre-fault 分摊到多 worker、region 拆成多个 shm 文件 | **正确性 + 启动时间**：TP≥2 时槽位选错是必踩项；大 region 预填充不再串行 | 两条已落地；#59544 卡在上游 host_register 重构，且我们在 Windows 上默认不 pin；#59546 是 Linux 专属 |
 | 单点（全 CLEAN） | `1757f6720c` #61390、`503e4e16ad` #63126、`8c6e770a1c` #63655、`18f8f96025` #59862 | 已发布的 fs block 视为已存、异步 lookup 迭代器异常、对象键按 `blocks_per_chunk` 命名、cache reset 释放 pending pin | **正确性**：边界条件 | 全部 CLEAN |
 
 ### A3. T1：hybrid Mamba / GDN 前缀缓存
@@ -505,3 +505,60 @@ hack 全部拿掉。
 # 推荐用法
 .venv-flashnext\Scripts\python.exe _dev\_scratch\run_test.py --gpu 1 tests/models/qwen4_exp/test_qsa_reference.py
 ```
+
+### B6. 第二批剩余 + 第三批（pin / 共享内存、事件元数据）
+
+### B6.1 新增落地
+
+| commit | 来源 | 说明 |
+| --- | --- | --- |
+| `5c93c0f629` | `19b0efce30` #61724 | 滑窗 block table 跳过空 head；4 个冲突各 1 处，按上面 B4 的预案重切完成 |
+| `18bb0ef3f3` | `2bea22002d` #58497 | 共享区槽位改用 `config.parallel.rank`，不再用 `current_device_index() % world_size` |
+| `eed8f98a61` | `483e0c24c7` #59545 | replicated 布局的 pre-fault 按 worker 分摊（`populate_shard`），TP=2 时启动预填充从串行变并行 |
+| `f048f38d50` | 本仓库 | 给 POSIX-only 的 `mmap.madvise` / `MAP_SHARED` 加 `# type: ignore`，否则每次改这个文件 mypy 钩子都挂 |
+| `7d4041d572` | `550c1cbb8b` #59703 | 占位事件保留 group 分类（`OffloadingEventsTracker` 收 `group_specs`） |
+| `1b84f5c89c` | `6af9fc27fc` #59855 | 挂起的 promotion 也带事件元数据 |
+
+`5c93c0f629` 与 `eed8f98a61` 的冲突都在「上游新功能 vs 我们自己的本地栈」的接缝上：
+前者是 `HiSparseResidentManager.pop_blocks_for_free`（我们把它折叠进 `req_to_blocks`，上游另有一条 residency row），
+保留了我们的结构并注明基类已经 trim；后者是 import 块（我们多 `current_platform`，上游多 `host_unregister`）。
+
+### B6.2 验证
+
+| 测试 | 结果 |
+| --- | --- |
+| `tests/v1/core/test_single_type_kv_cache_manager.py` | **50 passed** |
+| `tests/v1/core/test_kv_cache_utils.py` | **127 passed / 1 failed**（既有） |
+| `tests/v1/kv_offload/test_factory.py` | **47 passed** |
+| `tests/v1/kv_offload/cpu/test_manager.py` + `test_events.py` | **100 passed** |
+| `tests/v1/kv_connector/unit/offloading_connector/test_scheduler.py` | **308 passed / 3 failed**（三条基线全挂，已逐条对照） |
+| `tests/v1/core/prefix_cache/test_mamba_eagle_resume_checkpoint.py` | **13 passed** |
+
+`19b0efce30` 自带的 `test_populate_shard_prefaults_only_its_share` 原本只 patch `_madvise_populate_write`，
+在 Windows 上 `_get_populate_write_fn` 直接返回 fallback，断言拿到空列表。改成两个实现都 patch、
+只把 madvise 专有的那一页 probe 按平台加减，这样分片**偏移**在两种平台都被覆盖。
+
+### B6.3 三条新的判断修正
+
+1. **`70fc359d25`（#57453）树上已有**，连它带的测试都在 —— 这是第 4 条查重命中。
+2. **`d5051abaf1`（#58368）的回归测试也早就在树上**（`test_mamba_prefix_cache_drops_hash_block`，
+   和 `f1ad606eb9` 一起进来的），所以 T0 第 6 条彻底关闭：代码和测试都不缺。
+3. **`5341b5ba7d`（#59544）不能单独拿。** 我们树上的 pin 逻辑是内联在 `cpu/gpu_worker.py` 里的
+   `pin_mmap_region`；上游在 10-09 的 `b027ac8312`（#51956，XPU host registration）先把它抽成
+   `cpu/host_register.py`，#59544 再在这个新文件上做「只 pin 自己的槽位」。要拿就得先搬
+   `b027ac8312`（6 文件）。
+   更关键的是：**我们在 Windows 上默认根本不 pin** —— `pin_mmap_region` 开头
+   `if sys.platform == "win32" and VLLM_KV_OFFLOAD_PIN_MMAP != "1": return`，注释记录了一次
+   长上下文 run 在 pinned 情况下 fault、pageable 下稳定。所以 #59544 的收益对当前默认配置是 **0**，
+   只在重新打开 pinning 时才兑现。同理 `21f4b6dc84`（#59546，region 拆成多个 shm 文件）在
+   Windows 上 `num_segments` 恒为 1，是纯 Linux 优化。
+
+### B6.4 下一步
+
+第四批按 A2 的「恢复与重启」（`921ed7fa11`、`a64fc94081`、`6f51433838` CLEAN、`14aefcd4f9`）
+和「供给与背压」（`2b1f75c80f`、`02653fa22c`、`e113018f50`、`1d3f05aadb`）走 —— 这两组正是
+续写/异常路径，和我们 tier 的现状对得上。做之前先按 B6.3 的方式查重，并注意 `6f51433838` 是 CLEAN。
+
+共享区换命名 section 那件事（B4.1）仍建议单独一轮做，且要先补 `test_shared_offload_region.py`
+的 Windows 期望：当前树上这个文件是 **14 failed / 35 passed / 2 skipped**，失败集中在
+`madvise` 选择、`ftruncate` 清理、barrier 后 unlink、mp+sigkill 这些纯 Linux 语义的用例上。
