@@ -89,7 +89,7 @@ RecoverSSM/DFlash2/PLE 主机表；它是从 0.33 出发在 Linux Ampere 上做�
 | 部分块 / 尾块 | `cache_partial_block`、CoW、boundary-state offload（[`single_type_kv_cache_manager.py:153-160,427-450`](../../vllm/v1/core/single_type_kv_cache_manager.py)） | 同 + FGPC junction | 打平，**不搬** |
 | 等待者 pin / grace pin | **无**（grep 无 `pin_waiting_hit` / `_grace_pins`） | 有，`MAX_PINNED_WAITERS=16` | **缺口，T0** |
 | 会话一致让出 + miss 停放 | 无 | `cache_thrash.py` 834 行 | 缺口，但缓（T2） |
-| 长 prefill 下的解码 | `prefill_chunk_with_decodes`（固定上限，[`scheduler.py:729-742`](../../vllm/v1/core/sched/scheduler.py)） | `decode_first.py` 174 行（按需预留） | 精细版**缺口，T0** |
+| 长 prefill 下的解码 | `prefill_chunk_with_decodes`（固定上限，[`scheduler.py:729-742`](../../vllm/v1/core/sched/scheduler.py)） | `decode_first.py` 174 行（按需预留） | 精细版**已评不采纳**，见 §4.3 |
 | KV 主机层 | 有：`OffloadingConnector` + 文件映射 region（pageable）、写通 | 有：写回、units、credits、admission gate | **机制缺口 = 写入时机** |
 | PLE | 有：host FP8 表 47.68 GiB（pinned）+ 共享 section + SSD 路径 + host ngram ids（0.34 ms/step） | 有：图外进程、图内信号量、盘表、fault-adaptive 读 | 我们多数更好；唯一亮点是**图内信号量** |
 | RecoverSSM | coordinator + align（[`model_states/recoverssm.py`](../../vllm/v1/worker/gpu/model_states/recoverssm.py)），无 0.33 commit 链 | commit graph + snapshot ring + PP deferred commit | 依赖不同，**不搬** |
@@ -173,6 +173,13 @@ tokens，启动器注释里记着），merlin 反过来**明确拒绝** `--kv-ra
 
 ### 4.3 T0 — decode-first 的按需预留
 
+> **2026-11-07 已评：不采纳，代码已删。** 在这台机器上按构造不可能触发：
+> `block_size=1680` + `mamba_cache_mode=align` 让 prefill chunk 的最小粒度就是 1680 token，
+> 预算 2048 永远剩 368，排在后面的解码每步都分得到（实测间隔正好一个 step = 345 ms，从不被跳过）；
+> 真把 chunk 压到 1680 以下又被 Mamba 对齐 round 到 0，触发 `kept_prefill`。实测 knob 一次没触发，
+> 80K prefill 期间解码 49.68 → 2.90 tok/s，掉速来自**每步时长**而非分配。
+> 详见 [`DECODE_FIRST_DESIGN_2026-11-07.md`](DECODE_FIRST_DESIGN_2026-11-07.md)。
+
 我们有粗粒度版本：有人在解码时把 prefill 总预算压到 `prefill_chunk_with_decodes`
 （[`scheduler.py:729-742`](../../vllm/v1/core/sched/scheduler.py)），误伤是"解码只有 1 行也要压全预算"。
 merlin 的版本先算每个合格解码器**实际要的** token（含 MTP/DFlash2 verify 行），
@@ -180,6 +187,7 @@ merlin 的版本先算每个合格解码器**实际要的** token（含 MTP/DFla
 round 到 0）就**放弃收紧**（`kept_prefill` 计数），绝不饿死 prefill。
 
 **最小改造面**：`decode_first.py` 174 行 + 在 `_fair_prefill_budget` 里减掉 `reserved`（10~20 行）
+
 - env 注册。估计 60~100 行。
 
 **实测代价**（他们自己的数）：冷 64K~128K prefill 期间，其它会话保住 **28 %** 解码速度
@@ -258,8 +266,8 @@ EngineCore 走 fatal —— Windows 上重启代价是分钟级。merlin 的 `sa
    落在"做写回"那一格；且 `store_threshold=2` 不能替代写回（它放弃的正是被淘汰块的恢复）。
    → 直接进 4.1。
 2. **等待者 pin**（4.2，1~2 天）：先只做 waiter pin，不做 grace pin；用 §4.2 的双会话实验验。
-3. **decode-first**（4.3，半天）：直接搬 `decode_first.py`，挂在 `_fair_prefill_budget` 上，
-   默认关，和现有 `-PrefillChunkWithDecodes` 对比。
+3. **decode-first**（4.3，半天）：~~直接搬 `decode_first.py`，挂在 `_fair_prefill_budget` 上，
+   默认关，和现有 `-PrefillChunkWithDecodes` 对比。~~ **已删，不采纳**（见 §4.3 开头的实测结论）。
 4. **准入闸 + 编译闸**（4.6/4.7，各半天）：纯防御，无性能风险，先上。
 
 **下周（实验性质的，允许失败）**

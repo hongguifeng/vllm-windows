@@ -1,0 +1,411 @@
+# 上游同步调研：从 fork 到现在（2026-11-07）
+
+回答一个问题：**`hongguifeng/vllm-windows` 从 fork 到现在，上游有哪些更新值得合并进
+`flash-next-win`。**
+
+扫描时间 2026-11-07 00:25（Asia/Shanghai）。所有数字都可以用 §10 的命令复现。
+
+## 0. 结论
+
+1. **有两条上游通道，不是一条。** 我们的分支是从 `origin/main`（2026-09-18）拉出来的，
+   这条线只同步到 **2026-10-10**（PR #60973）；而 fork 的父仓库默认分支
+   `origin/vllm-for-windows` 已经到 **v0.33.0 / 2026-11-06**，上游内容到 **2026-10-31**
+   （PR #64802）。**后者是前者的超集**，多出 1042 个 commit。
+2. **整包 merge 不可行，别试。** `git merge-tree` 实测：合 `origin/main` 有 **38 个冲突
+   文件**，合 `origin/vllm-for-windows` 有 **82 个**（其中 37 个两条线都冲突，还包含 4 个
+   「上游删除 / 我们修改」）。原因是我们在 675 个文件上有 135 个 commit 的自有改动。
+3. **真正值得拿的不多。** 2256 个上游 commit 里，903 个带 ROCm/XPU/TPU/CPU/CI/docs 标签，
+   其中 399 个除了这些标签没有别的主题 —— 直接跳过。按我们的栈（Windows + sm_80 CMP
+   170HX + qwen4_exp/Qwen3.8 + MTP/DFlash + W4A16/EXL3 + host KV tier）过滤后，**T0 只有
+   7 条，T1 大约 25 条**。
+4. **最高价值的一块不在上游 vLLM，而在 SystemPanic 的 Windows 层。** v0.33.0 那个 release
+   commit 动 85 个文件，其中 **42 个和我们补过的文件重叠**；`vllm/v1/kv_offload/cpu/
+   shared_offload_region.py` 上游用 `CreateFileMapping` 命名 section 重写了，我们用的是
+   temp 目录里的 `.mmap` 文件 —— 这正是当前 host KV tier 故障调查的中心文件。
+5. **架构上要提前决定的事**：上游在把 KV cache 规划拆出 `kv_cache_planning.py`、把
+   KV connector 统一成 UMBP（代码只落到 3/10）、把 qwen4_exp 的 `config.py` 删掉重排。这些
+   会和我们改得最重的几个文件正面撞，越晚跟越贵。
+
+## 1. fork 拓扑
+
+| | |
+| --- | --- |
+| 当前项目 | `hongguifeng/vllm-windows`（GitHub 上 2026-10-01 建 fork） |
+| fork 父仓库 | `SystemPanic/vllm-windows`（默认分支 `vllm-for-windows`，`main` 是上游同步线） |
+| 源头 | `vllm-project/vllm` |
+| git 上的 fork 点 | `3ce95f3619` = 2026-09-18，`main` 最后一次同步上游（`Merge branch 'vllm-project:main'`） |
+| 本地分支 | `flash-next-win`，领先 `fork/flash-next-win` **17 个未推** commit |
+| 我们的改动 | 相对 fork 点 **135 commit / 675 文件**（其中 Python+csrc 约 175 个源文件） |
+
+注意：GitHub 上的 fork 创建日（10-01）和 git 分叉点（09-18）不是一回事。我们的 `main`
+在 10-01 之前就已经停在 09-18 的上游快照上，所以「从 fork 到现在」在 git 里就是
+**09-18 → 今天**这个窗口。
+
+## 2. 两条上游通道
+
+| | `origin/main` | `origin/vllm-for-windows`（fork 父仓库默认分支） |
+| --- | --- | --- |
+| 顶端 | `3073bab64f` 2026-10-29「Update README.md」 | `81bde37ea6` 2026-11-06「Simplified RTX Spark instructions」 |
+| 最后一次上游同步 | `ebe73f1474` 2026-10-10（到 PR #60973） | 内容上到 2026-10-31（PR #64802） |
+| 相对我们 HEAD 的差距 | 1216 个非 merge commit | **2256 个**非 merge commit |
+| 内容 | 纯上游 vLLM | 上游 vLLM + SystemPanic 的 Windows 补丁 |
+| 近期 release | 无 | v0.31.0（10-13）、v0.32.0（10-22）、v0.33.0（11-04） |
+
+`origin/main..origin/vllm-for-windows` = 1042 个 commit，其中按作者统计基本全是上游
+vLLM 贡献者（Javier 只占 3 条：两条 README + `vLLM for Windows v0.33.0 release`）。
+抽样验证 7 个我们 gap 里的 commit，**全部是 `vllm-for-windows` 的祖先** —— 所以它确实
+是超集。
+
+⚠️ 浅克隆假象：本仓库 `.git/shallow` 里有 `84030bbe3d`（2026-09-11），
+`vllm-for-windows` 这条线到那里就断了。所以 `git rev-list --count origin/vllm-for-windows..
+origin/main` 报 20326 并不代表真的分叉，只是 vllm 主线的老历史没被这条线带上。
+
+## 3. 合并成本实测
+
+用 `git merge-tree`（不落盘、不改工作区）算真实冲突面：
+
+| 目标 | 冲突文件数 | 说明 |
+| --- | --- | --- |
+| `origin/main` | **38** | 纯 content 冲突，2 个 modify/delete |
+| `origin/vllm-for-windows` | **82** | 含 4 个 modify/delete、qwen4_exp 目录重排 |
+| 两者的交集 | 37 | 这些是真正的硬骨头 |
+
+`origin/main` 那 38 个冲突里，上游在 gap 期间改得最狠的几个：
+
+| 文件 | 上游 commit 数 | 备注 |
+| --- | --- | --- |
+| `vllm/v1/worker/gpu/model_runner.py` | 39 | MRV2 主力，我们改了 224 行 |
+| `vllm/v1/core/sched/scheduler.py` | 26 | |
+| `vllm/v1/worker/gpu_worker.py` | 24 | |
+| `vllm/engine/arg_utils.py` | 18 | |
+| `vllm/v1/core/single_type_kv_cache_manager.py` | 16 | |
+| `vllm/v1/attention/backends/flashinfer.py` | 9 | |
+
+反直觉的一点：上游改得**最多**的两个文件反而不冲突 —— `vllm/config/vllm.py`（40 次）和
+`vllm/envs.py`（19 次）都能自动合并（两边改在不相邻的区域）。所以「上游改得多」不等于
+「难合」，真正的成本集中在 KV/调度/runner 这几个文件上。
+
+还有一处方向性问题：`csrc/libtorch_stable/quantization/gptq_allspark/allspark_qgemm_w8a16.cu`
+是「**上游删除 / 我们修改**」——上游已经退役 allspark w8a16，我们还在维护它。合上游就意味着
+决定这条路径留不留。
+
+我们改过、上游也改过的文件共 **97 个**（`_dev/_scratch/overlap_files.txt`）。这 97 个
+决定了下限：任何形式的整包 merge 都要人工过 38–82 个冲突。
+
+**结论：走 cherry-pick（重切补丁），不 merge。** 这也和本仓库既有的 `_dev/patches`
+做法一致。
+
+`origin/vllm-for-windows` 不能 merge 的额外原因：它的 lineage 是「每次 rebase 到新上游 +
+一个压平的 release commit」，和我们的 `main` 血统不共享 merge-base 附近的历史。它还会
+多删掉两个我们改过的文件：`csrc/libtorch_stable/mamba/static_switch.h` 和
+`csrc/libtorch_stable/moe/marlin_moe_wna16/generate_kernels.py`（这两处删除只发生在
+`vllm-for-windows` 上，`origin/main` 没有）。
+
+## 4. T0 —— 直接命中我们的硬件的 7 条
+
+「CLEAN」= 当前工作区 `git show <sha> | git apply --check` 通过；「重切」= 需要手工对
+（大多是 1–20 行的偏差）。
+
+注意日期：**10-10 之后的 commit 只存在于 `origin/vllm-for-windows`**（`origin/main` 的
+同步停在 #60973），所以下表中 10-13 之后的几条只能在 `vllm-for-windows` 那条线上找到。
+不过本地对象库已经 fetch 全了，直接按 hash cherry-pick 就行。
+
+| # | commit | 日期 | 内容 | 应用 | 为什么值得 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `bc3ddb198a` | 10-13 | `[Model][Qwen4Exp] FP8 QSA main KV cache on Ampere (sm_80, sm_86)` #60602 | 重切（`qsa.py` / `ops/qsa.py`，我们没改过这两个文件） | 我们的基线只有 #55557（fp8 QSA KV），Ampere 分支缺。这条补上 sm_80 的 e4m3 byte-decode（Triton 无 fp8 指针类型时按位解）+ 针对 A100 的 128-wide tile。**这是我们能把 QSA 主 KV 压到 fp8 的开关**，对 262K 上下文的 KV 池是直接的容量收益 |
+| 2 | `a2be4d3cc7` | 09-28 | `[Bugfix][Qwen4Exp] Release the profiling KV cache held by QSA key views` #58961 | **CLEAN** | QSA key view 把 profiling 阶段的 KV 缓存钉住不放，直接吃显存 |
+| 3 | `4f52fa35ef` | 10-05 | `[Bugfix] Fix Qwen4Exp PLE embedding rejecting INC (AutoRound) checkpoints` #59990 | 重切（`common/ngram_embedding.py`，我们改的是 `nvidia/` 下的同名文件） | 我们跑 AutoRound W4A16，PLE 是 qwen4_exp 的关键路径；这条让 PLE embedding 在 INC/AutoRound 权重且 `.*ple.*` 被排除量化时正确走未量化分支，否则 `NotImplementedError` |
+| 4 | `ac28877f0e` | 10-12 | `[Bugfix] Fix out-of-bounds lookahead in adaptive block verification` #60945 | **CLEAN** | 我们自己的 `vllm/v1/spec_decode/dynamic/adaptive_k.py` 是同一块功能；这条修越界 lookahead |
+| 5 | `6491f481a7` | 09-25 | `[Bugfix] Stop allocator fragmentation from shrinking the KV cache during memory profiling` #58430 | 重切（`gpu_worker.py`，我们改了 79 行） | 分配器碎片让 profiling 报出来的可用显存偏小 → KV 池被平白砍掉。和我们 `_scoped_allocator_max_split` 是同一个问题域，**直接加 KV 池容量** |
+| 6 | `d5051abaf1` | 09-25 | `[Bugfix][Mamba] Restore prompt-tail prefix-cache hits with MTP` #58368 | 重切（`single_type_kv_cache_manager.py`，**2 行**） | 我们为了 prompt-tail 命中做了本地 workaround（`drop_eagle_checkpoint_block`）。这条是上游同问题的正式修法，先对齐再决定能不能撤掉本地 hack |
+| 7 | `6fa67afed9` | 10-06 | `[Bugfix][Core] Retire stale Mamba spec blocks in prefill checkpoint steps` #59759 | **CLEAN** | MTP + prefill checkpoint 下 mamba spec block 不回收；同一文件、同一问题域 |
+
+另有 3 条也是一行级、可以顺手带：
+
+- `79468c20ef` `[Bugfix][GDN] Fix stateless first-chunk classification` #51565（**CLEAN**）
+- `e161a0798c` `[Perf][Core] Reduce free KV cache queue overhead` #60269（**CLEAN**）
+- `19b0efce30` `[Perf][Core] Skip the null head of sliding-window block tables` #61724（重切，6 个文件）
+
+## 5. T1 —— 按主题分组，值得排期
+
+### 5.1 KV offload / host tier（52 条，我们当前主线）
+
+这一块上游 10 月修得非常密，而且**改的就是我们正在改的文件**
+（`kv_transfer/.../offloading/{events,scheduler}.py`、`v1/kv_offload/cpu/*`、
+`v1/simple_kv_offload/manager.py`）。按语义分四组，建议按组重切：
+
+| 组 | commits | 内容 |
+| --- | --- | --- |
+| 事件元数据 | `70fc359d25`(#57453)、`6af9fc27fc`(#59855)、`550c1cbb8b`(#59703) | 批量转换/占位事件里丢 offload 元数据和 group 分类 |
+| 恢复与重启 | `921ed7fa11`(#60810)、`a64fc94081`(#60574)、`6f51433838`(#63010, **CLEAN**)、`14aefcd4f9`(#62929) | resume 后 block table 没重置、同 step 新 load 被覆盖、cursor 不复位、cache reset 后 promotion 被提前放行 |
+| 供给与背压 | `2b1f75c80f`(#61780)、`02653fa22c`(#59140)、`e113018f50`(#61050)、`1d3f05aadb`(#63652) | 二层 store 失败当背压、按比例丢弃算错、LRU 批量 store 丢运行中前缀、把滑窗块当有效块存 |
+| pin / 共享内存 | `2bea22002d`(#58497, **CLEAN**)、`5341b5ba7d`(#59544)、`483e0c24c7`(#59545)、`21f4b6dc84`(#59546) | 用 worker rank 选共享槽位（**多 worker / TP≥2 时必踩**）、只 pin 自己的槽位、pre-fault 分给多 worker、把 region 拆成多个 shm 文件 |
+
+另有 4 条只动 `tiering/` 的新文件、**CLEAN**：`1757f6720c`(#61390)、`503e4e16ad`(#63126)、
+`8c6e770a1c`(#63655)、`18f8f96025`(#59862)。
+
+### 5.2 hybrid Mamba / GDN 前缀缓存（78 条）
+
+按依赖顺序上，它们是同一个 bug 家族的不同切面：
+
+`d5051abaf1`(#58368) → `6fa67afed9`(#59759) → `7e583e615c`(#59175, align 模式下的
+block 预留与 prompt-end 驱逐) → `d8fa463e2b`(#60533, hybrid 边界不一致，最大的一条) →
+`3d6853b32c`(#55601) → `0bce411a07`(#55390, MTP draft group 定位标注) →
+`0bfeb8d0e3`(#54163, DFlash/DSpark 不再丢最后一个前缀块) → `2fb320d830`(#61589,
+EAGLE 前缀缓存的 lookahead block hash)
+
+性能侧：
+
+- `87a4bf664f`(#58763) GDN 纯 spec-decode 行切片，替掉 host-mask gather
+- `dd3bc9c72f`(#58762) 跨 KV cache group 复用 Mamba/GDN metadata
+- `c825e1d235`(#58737) mamba align block-table gather 合成 1 个 Triton kernel，**7→1，该 kernel 6x**
+- `10cc2f6ae2`(#55504) 给 GDN spec decode 的 query 宽度加上界
+- `3dc6def360`(#53036) adaptive verification 的 varlen Mamba2 decode
+
+### 5.3 Spec decode / DFlash / MTP（172 条，我们只挑得到 10 条左右）
+
+- `74c5cbcd7b`(#57053) **autoregressive speculator 尊重 dynamic K，kernel 1.2–1.3x** —— 我们自带 adaptive K，这条是配套
+- `fbe133ff30`(#61509) adaptive verification 的 profiling cache 不该算进 CUDA graph 显存
+- `4135590ffe`(#63431) 同上，跳过 CUDA graph 显存 profiling 里的自适应验证成本测量
+- `388a610dfb`(#59511) / `04730e8270`(#57632) DFlash 的 context combine / K-V 预计算挪进 draft CUDA graph
+- `856b98415b`(#62784) 没有请求能用上 draft 的 step 直接不 drafting
+- `37cf712552`(#63251) drafter 不能越出自己的 rotary cache
+- `c4d424c2e2`(#56448) DFlash/DSpark profiling query batch 加上界
+- `d2983f2f16`(#56734) dummy draft step 别通过过期 block-table 行写 KV
+
+### 5.4 其余值得看的单点
+
+- `554340f3d3`(#46963) **NVFP4 KV cache 在 SM8x/SM12x + FlashInfer**（CLEAN）。这台机器
+  `.venv` 里确实装了 flashinfer 0.6.11.post3，但 `requirements/cuda.txt` 写着
+  `sys_platform != "win32"` —— 先确认 Windows 上 FlashInfer 真能跑，再决定要不要
+- `183625d4f9`(#60219) `--moe-backend marlin` 遇到未量化 MoE 层回退到 auto
+- `9b29370524`(#58950) 8-bit 非对称 GPTQ MoE 的 w13 zero-point 分片
+- `e5fce7b56b`(#57421) Marlin/Humming 共享 persistent workspace
+
+## 6. Windows 层：SystemPanic v0.32/v0.33 与我们重叠的 42 个文件
+
+这是本次调研里**投入产出比最高**的一块，但也是最容易被忽略的，因为它不是「上游 vLLM」，
+而是 fork 父仓库自己维护的 Windows 补丁。
+
+事实：
+
+- v0.32.0（10-22）和 v0.33.0（11-04）各自是一个**压平的 release commit**
+  （parents 分别是 `f7b9207924` / `4ba787ec99`），**互为兄弟而不是父子** —— 它们各自
+  rebase 到当时的上游。所以只能按文件比，不能按 commit 顺序走。
+- v0.33.0 那个 commit 动 **85 个文件**，其中 **42 个是我们也改过的**
+  （`_dev/_scratch/v033_files.txt` 是全表）。
+- 我们仓库根的两个 Windows 构建脚本确实是从这条线拿的，而且**基本已经对齐**：
+  `fix_cuda_13_align.py` 与上游只差文件末尾换行；`fix_cutlass_msvc.py` 上游多出的唯一实质改动是
+  arm64 的 `tensor_fill.h`（`Element(NAN)` → `std::numeric_limits<float>::quiet_NaN()`），
+  **对 x86 无影响**。`requirements/windows.txt` 只差一行：`triton-windows==3.6.0.post26`（我们）
+  vs `3.8.0.post29`（上游）—— 这是我们有意钉的版本，需要单独确认，不是 bug。
+
+最需要看的一个文件：**`vllm/v1/kv_offload/cpu/shared_offload_region.py`**
+
+| | 我们的实现 | 上游 v0.32.0 / v0.33.0 |
+| --- | --- | --- |
+| 共享内存 | temp 目录下的 `vllm_offload_<engine_id>.mmap` 文件，映射后靠句柄 | `_winapi.CreateFileMapping(INVALID_HANDLE_VALUE, …)` 建 **pagefile-backed 命名 section**，`mmap(-1, size, tagname=name)` 打开 |
+| 生命周期 | 「Windows 不肯删映射中的文件」，只能映射关掉后再删，另加 `_sweep_stale_regions()` 扫残留 | 内核在最后一个句柄/视图关闭时释放，**没有 unlink 这回事** |
+| 创建者选举 | 对 temp 文件 `O_CREAT\|O_EXCL`，赢的那个 `ftruncate`，其余轮询等文件长大 | `ERROR_ALREADY_EXISTS` 当 `O_EXCL` 用 |
+| 空间不足 | 无专门处理 | 捕获 Win32 **1455**（commit limit）并给出「减小 CPU offloading 或加大 page file」的明确报错 |
+| 预填充 | 无 madvise 时逐页 touch | `MADV_POPULATE_WRITE`，并按 `_MIN_SEGMENT_BYTES = 1 GiB` 分片绕过 per-file 串行化 |
+
+我们的本地注释写着「Windows 既没有 POSIX 共享内存也没有 MADV_*」，而上游证明了**有等价的
+`CreateFileMapping` 路径**。再叠加一条已有的观察：`_dev/docs/FORK_CMP170HX_SURVEY_V2_2026-10-22.md`
+里记着「全开会吃掉 114 GiB/进程并以**错误 1455** 杀掉 TP worker」—— 上游那段代码正是为这个
+错误写的。**建议先读这一份实现，再决定要不要把我们的 file-based 方案换掉**（这一步不需要
+动任何别的上游代码，风险可控，而且直接落在当前 KV tier 的故障调查上）。
+
+其余 10 月 Windows 侧改动较大、和我们的痛点重合的文件（v0.32.0 → v0.33.0 的规模）：
+
+`vllm/distributed/device_communicators/shm_broadcast.py` +87、`parallel_state.py` +83、
+`v1/executor/multiproc_executor.py` +170、`v1/engine/utils.py` +176、`vllm/v1/worker/gpu_worker.py`
++98、`vllm/utils/system_utils.py` +114、`vllm/compilation/compiler_interface.py` +111、
+`vllm/envs.py` ±155。这些是 Windows 多进程 / 共享内存 / 编译缓存，正好是我们打补丁最密的地方
+（注意：这个 stat 里混了同期上游 vLLM 的改动，不是纯 Windows 增量）。
+
+## 7. 明确不要引入
+
+| 类别 | 依据 | 量级 |
+| --- | --- | --- |
+| ROCm / XPU / TPU / CPU / ARM64 / RTX Spark / Rust frontend / NIXL / Mooncake / P2P / OBJ / KVCR / CI | 我们的硬件是 2× sm_80 + Windows | 903 条带这类标签，其中 **399 条除此外无其他主题 → 直接跳过** |
+| HiSparse（27 条） | 依赖 host pool + trtllm-gen，且重写了 `block_pool.py` / `single_type_kv_cache_manager.py`；与我们的改动正面冲突，sm_80 上没看到收益证据 | 27 |
+| SM90/SM100 专属 | `XQA on SM12x`、`UltraQuant 4-bit KV`、`fp8_ds_mla on SM90`、`Humming on SM90`、`CUTLASS W4A8` 等 | 约 20 |
+| 模型专属 | GLM-5.3-Flash / Kimi-K3 / DeepSeek-V4 / MiniMax-M3 / Nemotron / Granite | 约 120 |
+| 纯文档 / 测试重排 / ruff / CODEOWNERS | — | 约 40 |
+
+## 8. 架构变动预警（不是「合并」，是「要不要跟」）
+
+上游在 10 月做了几个会让我们越来越难跟的重构，**建议现在就定调**：
+
+| 重构 | commit | 影响 |
+| --- | --- | --- |
+| **UMBP** 统一 KV connector | `a97d19d792`(#61789, 10-15)、`82b7dad5e3`(#61790, 10-20)、`c0f9fff649`(#61791, 10-24)，测试 `51d43b3683`(#61792, 10-26) | 新增 `kv_transfer/kv_connector/v1/umbp/` 约 1800 行：`KVLayoutPlanner` / `KVRange` / `KVRegion` / `BlockIdentityCodec` / `RankTopology` + `UMBPStoreConnector`。代码只到 3/10，5–10 未落。**这看起来就是上游版的「我们正在手写的那层 KV tier」** —— 值得先读，决定我们的 tier 是挂在它上面还是继续独立 |
+| KV 规划拆文件 | `df6c7ad031`(#61183, 10-13)、`b544587408`(#53558) | `kv_cache_utils.py` 里的规划逻辑搬到新的 `v1/core/kv_cache_planning.py`，并引入可插拔的 `KVCacheConfigBuilder`。我们改得最重的几个文件之一 |
+| 可插拔 KV cache dtype | `9499c949be`(#52670, 10-20) | KV cache 数据类型变成插件，和我们的 fp8/nvfp4 试验相关 |
+| qwen4_exp 重排 | 10 月（**在 `origin/main` 的 gap 里就已经发生**） | 上游删掉 `vllm/models/qwen4_exp/config.py`（合 `origin/main` 时就报 modify/delete），新增 `common/ops/ple.py`、`common/ngram_embedding.py`、`nvidia/ops/cute_dsl/`。我们在 `nvidia/{model,mtp,ple_layer,ngram_embedding}.py`、`nvidia/ple_ssd*.py`、`exl3_ple.py`、`nvidia/qsa.py` 上的定制要跟着挪 |
+
+## 9. 建议的执行顺序
+
+1. **先做 Windows 层对照**（§6）：只读 v0.33.0 的 `shared_offload_region.py`，决定是否替换。
+   不牵动上游代码，收益直接落在当前故障上。
+2. **T0 里两条 CLEAN 的直接上**：`a2be4d3cc7`、`6fa67afed9`（外加 §4 末的
+   `79468c20ef`、`e161a0798c`）。
+3. **T0 里 5 条重切**：`bc3ddb198a`（最值钱）、`4f52fa35ef`、`6491f481a7`、
+   `d5051abaf1`、`ac28877f0e`。
+4. **KV offload 四组按组重切**（§5.1），顺序：事件元数据 → 恢复与重启 → 供给与背压 → pin/共享内存。
+   其中 `2bea22002d` 是 CLEAN 且 TP≥2 时必踩，可以提前。
+5. **hybrid Mamba 链**（§5.2）按给定顺序一条一条上，它是同一 bug 家族的连环修，跳着来会互相打架。
+6. **spec decode / GDN 性能**（§5.2 后半 + §5.3）视性能目标排期。
+7. 先 **不要**碰 UMBP / KV 规划拆分（§8），等它们落地到 5/10 以上再评估。
+
+工作区现在有未提交的 KV tier 改动，cherry-pick 请在 scratch 分支或 worktree 里做：
+
+```powershell
+git worktree add ..\vllm-windows-upstream -b upstream-probe flash-next-win
+cd ..\vllm-windows-upstream
+# 单条：能 apply 就直接落地
+git show <sha> | git apply --3way
+# 或者
+git cherry-pick -n <sha>
+```
+
+## 10. 复现方法
+
+```powershell
+git fetch --all --prune
+
+# 拓扑
+git merge-base flash-next-win origin/main            # 3ce95f3619（09-18）
+git rev-list --count --no-merges flash-next-win..origin/main               # 1216
+git rev-list --count --no-merges flash-next-win..origin/vllm-for-windows   # 2256
+
+# 冲突面（不落盘）
+git merge-tree --write-tree --name-only flash-next-win origin/main
+
+# 单条是否还贴得上
+git show <sha> | git apply --check --whitespace=nowarn
+
+# 主题分桶（本次用的筛选）
+git log --no-merges --format='%h|%ad|%an|%s' --date=short flash-next-win..origin/vllm-for-windows
+```
+
+底稿（`_dev/_scratch/`，未提交）：
+
+- `upstream_gap.txt` — `origin/main` 侧 1216 条
+- `vfw_gap.txt` / `vfw_bucketed.txt` — `vllm-for-windows` 侧 2256 条 + 主题标签
+- `overlap_files.txt` — 上游改过且我们也改过的 97 个文件
+- `overlap_hotspots.txt` — 这 97 个文件各自被上游改了多少次
+- `conflicts_main.txt` / `conflicts_vfw.txt` — 38 / 82 个冲突文件
+- `v033_files.txt` — v0.33.0 release commit 动的 85 个文件
+
+局限：`git apply --check` 只是「此刻能否贴上」的快照，重切成本不等于不可做；
+冲突数来自 `merge-tree` 的 3-way 合并，和逐条 cherry-pick 的冲突不是一回事（后者通常更少）。
+
+---
+
+# 附录 A：合并清单（一页表）
+
+「成本」列：**CLEAN** = 当前工作区 `git apply --check` 通过；**小重切** = 1–20 行偏差；
+**重切** = 多文件、要逐块核对。收益里标「推断」的是我的判断而非上游实测数字。
+
+## A1. T0：直接命中我们的硬件 / 模型 / 权重格式（10 条）
+
+| # | commit | PR | 内容 | 收益 | 成本 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `bc3ddb198a` | #60602 | Qwen4Exp 的 QSA 主 KV 在 sm_80/sm_86 上支持 fp8 e4m3：我们树上 `IS_FP8` 分支直接 `keys.to(query.dtype)`，依赖 Triton 的 fp8 指针类型，sm_89 以下没有 → sm_80 上 fp8 QSA KV 实际上走不通。这条改成按位解码，并加 A100 专用 128-wide tile | **容量**：fp8 QSA KV 在 sm_80 上才真正成立，该组 KV 体积减半、262K 上下文的 KV 池约 ×2（推断，精度需实测） | 小重切（`ops/qsa.py`、`qsa.py`，我们没动过这两个文件） |
+| 2 | `a2be4d3cc7` | #58961 | QSA key view 持有的 profiling KV 缓存及时释放 | **容量**：启动/profiling 不再白占一份 KV | CLEAN |
+| 3 | `4f52fa35ef` | #59990 | PLE embedding 识别 INC/AutoRound 的 `extra_config` 排除项，走未量化分支 | **可加载性**：AutoRound/INC 版 Flash-Next 不再 `NotImplementedError`；我们正好跑这个组合 | 小重切 |
+| 4 | `ac28877f0e` | #60945 | adaptive block verification 的 lookahead 越界读修复 | **正确性**：我们自写的 `adaptive_k.py` 走同一条路 | CLEAN |
+| 5 | `6491f481a7` | #58430 | profiling 期间用 `max_split_size` 抑制分配器碎片 | **容量**：碎片吃掉的显存直接回到 KV 池（与我们 `_scoped_allocator_max_split` 同一问题域） | 小重切（`gpu_worker.py` 我们改了 79 行） |
+| 6 | `d5051abaf1` | #58368 | MTP 下恢复 prompt-tail 前缀缓存命中（实为 2 行） | **延迟**：多轮/续写场景尾部命中；也是撤掉我们 `drop_eagle_checkpoint_block` 本地 hack 的前提 | 小重切 |
+| 7 | `6fa67afed9` | #59759 | prefill checkpoint 步骤回收陈旧的 mamba spec block | **正确性 + 容量** | CLEAN |
+| 8 | `79468c20ef` | #51565 | GDN stateless first-chunk 归类修正 | **正确性**：GDN prefill 元数据首个 chunk | CLEAN |
+| 9 | `e161a0798c` | #60269 | 降低 free KV cache 队列开销 | **CPU**：每步调度线程开销 | CLEAN |
+| 10 | `19b0efce30` | #61724 | 跳过 sliding-window block table 的空 head | **CPU/带宽**：每步 block table 拷贝与 kernel 入参 | 重切（6 文件） |
+
+## A2. T1：KV offload / host tier（我们当前主线，改的就是我们在改的文件）
+
+| 组 | commits | 内容 | 收益 | 成本 |
+| --- | --- | --- | --- | --- |
+| 事件元数据 | `70fc359d25` #57453、`6af9fc27fc` #59855、`550c1cbb8b` #59703 | 批量转换和占位事件里 offload 元数据 / group 分类被丢掉 | **正确性**：tier 侧的指标与命中判定不再失真 | 三条重切 |
+| 恢复与重启 | `921ed7fa11` #60810、`a64fc94081` #60574、`6f51433838` #63010（CLEAN）、`14aefcd4f9` #62929 | resume 后 block table 没重置、同 step 的新 load 被覆盖、store cursor 不复位、cache reset 后 promotion 提前放行 | **正确性**：会话续写/重启不串味 —— 我们的 tier 正在做续写 | 一条 CLEAN，三条重切 |
+| 供给与背压 | `2b1f75c80f` #61780、`02653fa22c` #59140、`e113018f50` #61050、`1d3f05aadb` #63652 | 二层 store 失败当背压、按比例丢弃算错、LRU 批量 store 丢运行中前缀、把滑窗块当有效块存 | **稳定性**：写盘/写二层失败时不至于雪崩或丢请求前缀 | 四条重切 |
+| pin / 共享内存 | `2bea22002d` #58497（CLEAN）、`5341b5ba7d` #59544、`483e0c24c7` #59545、`21f4b6dc84` #59546 | 用 worker rank 选共享槽位、只 pin 自己的槽位、pre-fault 分摊到多 worker、region 拆成多个 shm 文件 | **正确性 + 启动时间**：TP≥2 时槽位选错是必踩项；大 region 预填充不再串行 | 一条 CLEAN，三条重切 |
+| 单点（全 CLEAN） | `1757f6720c` #61390、`503e4e16ad` #63126、`8c6e770a1c` #63655、`18f8f96025` #59862 | 已发布的 fs block 视为已存、异步 lookup 迭代器异常、对象键按 `blocks_per_chunk` 命名、cache reset 释放 pending pin | **正确性**：边界条件 | 全部 CLEAN |
+
+## A3. T1：hybrid Mamba / GDN 前缀缓存
+
+| 顺序 | commit | 内容 | 收益 | 成本 |
+| --- | --- | --- | --- | --- |
+| 1 | `6fa67afed9` #59759 | 见 A1-7 | — | CLEAN |
+| 2 | `7e583e615c` #59175 | align 模式下 mamba prefill checkpoint 的 block 预留与 prompt-end 驱逐 | **正确性**：prefix cache 边界算错会少命中或多占 | 重切 |
+| 3 | `d8fa463e2b` #60533 | hybrid Mamba 前缀缓存边界不一致（这条最大，16 个文件） | **正确性**：hybrid 模型的块边界统一 | 重切（大） |
+| 4 | `3d6853b32c` #55601 | 前缀命中时用 `mamba_block_size` 给 hybrid mamba state index 播种 | **正确性** | 小重切 |
+| 5 | `0bce411a07` #55390 | hybrid grouping 路径上按位置标注 MTP draft KV group | **正确性**：MTP + hybrid 的 KV 分组 | 小重切 |
+| 6 | `0bfeb8d0e3` #54163 | DFlash/DSpark 不再丢掉最后一个前缀块 | **延迟**：前缀命中 + 可能替掉我们的本地 workaround | 小重切 |
+| 7 | `2fb320d830` #61589 | EAGLE 前缀缓存的 lookahead block hash（24 个文件） | **延迟**：spec decode 下的前缀命中率 | 重切（大） |
+
+性能侧（可选、独立）：
+
+| commit | 内容 | 收益 |
+| --- | --- | --- |
+| `87a4bf664f` #58763 | GDN 纯 spec-decode 行切片，替掉 host-mask gather | **延迟**：少一次 host→device mask 构造 |
+| `dd3bc9c72f` #58762 | 跨 KV cache group 复用 Mamba/GDN metadata | **CPU**：每步元数据构建 |
+| `c825e1d235` #58737 | mamba align block-table gather 合成 1 个 Triton kernel | **上游实测：7 个 kernel 合 1，该 kernel 6x** |
+| `10cc2f6ae2` #55504 | GDN spec decode 的 query 宽度加上界 | **正确性/稳定性** |
+| `3dc6def360` #53036 | adaptive verification 的 varlen Mamba2 decode | **延迟**：自适应验证路径 |
+
+## A4. T1：spec decode / DFlash / MTP
+
+| commit | 内容 | 收益 | 成本 |
+| --- | --- | --- | --- |
+| `74c5cbcd7b` #57053 | autoregressive speculator 尊重 dynamic K | **延迟**：上游实测 kernel 1.2–1.3x，我们自带 adaptive K，属配套 | 重切（14 文件） |
+| `388a610dfb` #59511 | DFlash 的 context combine 与 anchor 进 draft CUDA graph | **延迟**：每步少几次 launch | 重切 |
+| `04730e8270` #57632 | DFlash 的 context K/V 预计算进 draft CUDA graph | 同上 | 重切 |
+| `fbe133ff30` #61509 | adaptive verification 的 profiling cache 不算进 CUDA graph 显存 | **容量**：graph 显存不再被多算，KV 池受益 | 重切 |
+| `4135590ffe` #63431 | CUDA graph 显存 profiling 时跳过自适应验证成本测量 | 同上 | 重切 |
+| `856b98415b` #62784 | 没有请求能用上 draft 的 step 跳过 drafting | **延迟**：空转 step | 重切（9 文件） |
+| `37cf712552` #63251 | drafter 不越出自己的 rotary cache | **正确性** | 重切（5 文件） |
+| `c4d424c2e2` #56448 | DFlash/DSpark profiling query batch 加上界 | **稳定性**：启动 OOM | 小重切 |
+| `d2983f2f16` #56734 | dummy draft step 不通过过期 block-table 行写 KV | **正确性** | 小重切 |
+
+## A5. T1：其它单点
+
+| commit | 内容 | 收益 | 成本 |
+| --- | --- | --- | --- |
+| `554340f3d3` #46963 | NVFP4 KV cache 支持 SM8x + FlashInfer | **容量**：KV 压到 4 bit（推断）；前提是 Windows 上 FlashInfer 真能用 | CLEAN |
+| `183625d4f9` #60219 | `--moe-backend marlin` 遇到未量化 MoE 层回退 `auto` | **可加载性**：混合量化检查点不再报错 | 小重切 |
+| `9b29370524` #58950 | 8-bit 非对称 GPTQ MoE 的 w13 zero-point 分片 | **正确性** | 小重切 |
+| `e5fce7b56b` #57421 | Marlin / Humming 共享 persistent workspace | **容量**：少一份 workspace | 小重切 |
+
+## A6. Windows 层（按文件比，不按 commit 走）
+
+| 目标 | 上游来源 | 内容 | 收益 | 成本 |
+| --- | --- | --- | --- | --- |
+| `vllm/v1/kv_offload/cpu/shared_offload_region.py` | v0.32.0 / v0.33.0 | `_winapi.CreateFileMapping` 建 pagefile-backed **命名 section** 取代 temp 文件；`ERROR_ALREADY_EXISTS` 当 `O_EXCL`；捕获 **1455** 给明确报错；`MADV_POPULATE_WRITE` + 1 GiB 分片 | **稳定性**：消掉「映射中的文件删不掉」和「commit limit 打爆后台 worker」两类故障 —— 直接落在当前 KV tier 的故障调查上 | 中（单文件替换 + 回归） |
+| `vllm/distributed/device_communicators/shm_broadcast.py` / `parallel_state.py` | v0.33.0 | Windows 共享内存路径（v0.32→v0.33 +87 / +83 行） | **稳定性**：TP worker 建链 | 中（要拆出上游同期改动） |
+| `vllm/v1/executor/multiproc_executor.py` / `v1/engine/utils.py` | v0.33.0 | Windows 多进程启动与清理（+170 / +176 行） | **启动可靠性** | 中 |
+| `vllm/v1/worker/gpu_worker.py` / `vllm/utils/system_utils.py` / `vllm/compilation/compiler_interface.py` | v0.33.0 | Windows 显存查询 / 编译缓存（+98 / +114 / +111 行） | **启动速度 + 容量** | 中 |
+| `fix_cutlass_msvc.py` / `requirements/windows.txt` | v0.33.0 | 只差 arm64 的 `tensor_fill.h` 修 + `triton-windows` 版本钉 | 基本已对齐，**不用动** | — |
+
+## A7. 明确不合
+
+| 内容 | 理由 |
+| --- | --- |
+| ROCm / XPU / TPU / CPU / ARM64 / RTX Spark / Rust frontend / NIXL / Mooncake / P2P / OBJ / KVCR / CI | 903 条带这类标签，其中 399 条除此之外没有主题 |
+| HiSparse（27 条） | 面向 host pool + trtllm-gen，重写 `block_pool.py` / `single_type_kv_cache_manager.py`，与我们的改动正面冲突，sm_80 上无收益证据 |
+| SM90/SM100 专属（XQA on SM12x、UltraQuant 4-bit KV、`fp8_ds_mla` on SM90、Humming on SM90、CUTLASS W4A8…） | 硬件不对 |
+| 模型专属（GLM-5.3 / Kimi-K3 / DeepSeek-V4 / MiniMax-M3 / Nemotron / Granite…） | 约 120 条，我们不跑这些模型 |
+| 整包 merge `origin/main` 或 `origin/vllm-for-windows` | 38 / 82 个冲突文件，且 vfw 会删掉我们改过的文件 |
+
+## A8. 建议批次
+
+| 批次 | 内容 | 条数 | 预期 |
+| --- | --- | --- | --- |
+| 第 1 批 | A6 第一行（`shared_offload_region.py` 对照）+ A1 的 CLEAN 四条（`a2be4d3cc7`、`ac28877f0e`、`6fa67afed9`、`79468c20ef`）+ `e161a0798c` | 6 | 先止血：故障调查 + 5 条零风险清理 |
+| 第 2 批 | A1 剩余（`bc3ddb198a`、`4f52fa35ef`、`6491f481a7`、`d5051abaf1`、`19b0efce30`） | 5 | 容量 + 可加载性 |
+| 第 3 批 | A2 的 pin/共享内存组 + 事件元数据组 | 7 | 把 host tier 的地基对齐 |
+| 第 4 批 | A2 的恢复与重启组 + 供给与背压组 | 8 | 续写/异常路径 |
+| 第 5 批 | A3 的 1→7 顺序链 | 7 | hybrid 前缀缓存正确性 |
+| 第 6 批 | A4 / A5 按性能目标挑 | 5–8 | 延迟与容量 |
