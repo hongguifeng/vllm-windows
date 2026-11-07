@@ -91,7 +91,9 @@ def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0) -> N
 
 
 def _madvise_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> None:
-    mmap_obj.madvise(_MADV_POPULATE_WRITE, offset, length)
+    # POSIX-only; mypy on Windows sees an mmap without `madvise`.
+    madvise = mmap_obj.madvise  # type: ignore[attr-defined]
+    madvise(_MADV_POPULATE_WRITE, offset, length)
 
 
 def _fallback_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> None:
@@ -214,11 +216,12 @@ class SharedOffloadRegion:
                     self.fd, self.total_size_bytes
                 )
             else:
-                self.mmap_obj = mmap.mmap(
+                # POSIX-only; mypy on Windows sees an mmap without these.
+                self.mmap_obj = mmap.mmap(  # type: ignore[call-arg]
                     self.fd,
                     self.total_size_bytes,
-                    flags=mmap.MAP_SHARED,
-                    prot=mmap.PROT_READ | mmap.PROT_WRITE,
+                    flags=mmap.MAP_SHARED,  # type: ignore[attr-defined]
+                    prot=mmap.PROT_READ | mmap.PROT_WRITE,  # type: ignore[attr-defined]
                 )
 
             if populate_only_on_creator and self._creator:

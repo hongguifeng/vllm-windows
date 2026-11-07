@@ -605,14 +605,16 @@ def test_fallback_populate_write_preserves_bytes_and_faults_pages():
     if not hasattr(mmap, "MADV_DONTNEED"):
         pytest.skip("MADV_DONTNEED is unavailable")
 
-    mmap_obj = mmap.mmap(
+    mmap_obj = mmap.mmap(  # type: ignore[call-arg]
         -1,
         size,
-        flags=mmap.MAP_SHARED,
-        prot=mmap.PROT_READ | mmap.PROT_WRITE,
+        flags=mmap.MAP_SHARED,  # type: ignore[attr-defined]
+        prot=mmap.PROT_READ | mmap.PROT_WRITE,  # type: ignore[attr-defined]
     )
     try:
-        mmap_obj.madvise(mmap.MADV_DONTNEED, 0, size)
+        # POSIX-only; mypy on Windows sees an mmap without `madvise`.
+        madvise = mmap_obj.madvise  # type: ignore[attr-defined]
+        madvise(mmap.MADV_DONTNEED, 0, size)  # type: ignore[attr-defined]
         if any(_page_residency(mmap_obj, size)):
             pytest.skip("kernel did not discard anonymous mmap pages")
 
