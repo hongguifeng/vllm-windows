@@ -70,6 +70,25 @@ if _IS_WINDOWS:
     _kernel32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
     _kernel32.CloseHandle.restype = ctypes.wintypes.BOOL
     _kernel32.CloseHandle.argtypes = [ctypes.wintypes.HANDLE]
+    _kernel32.CreateFileW.restype = ctypes.wintypes.HANDLE
+    _kernel32.CreateFileW.argtypes = [
+        ctypes.wintypes.LPCWSTR,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.LPVOID,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.DWORD,
+        ctypes.wintypes.HANDLE,
+    ]
+
+    _GENERIC_READ = 0x80000000
+    _GENERIC_WRITE = 0x40000000
+    _FILE_SHARE_ALL = 0x01 | 0x02 | 0x04  # read, write, delete
+    _CREATE_NEW = 1
+    _OPEN_EXISTING = 3
+    _FILE_ATTRIBUTE_NORMAL = 0x80
+    _FILE_FLAG_DELETE_ON_CLOSE = 0x04000000
+    _ERROR_FILE_EXISTS = 80
 
     _INVALID_HANDLE_VALUE = ctypes.wintypes.HANDLE(-1).value
     _PAGE_READWRITE = 0x04
@@ -106,6 +125,43 @@ class _WinSection:
 def _as_buffer(obj: object) -> Any:
     """The buffer view of whichever backing this region uses."""
     return obj.buffer() if isinstance(obj, _WinSection) else obj
+
+
+if _IS_WINDOWS:
+    import msvcrt
+
+    def _open_region_fd(path: str, create: bool) -> int:
+        """Open the region file asking Windows to delete it on the last close.
+
+        Windows refuses to remove a file while any mapping of it is alive, so
+        without this the region had to be left behind and reaped at the next
+        start (and a big region meant a big stale file after every crash).
+        Delete-on-close keeps the name resolvable for workers that have not
+        joined yet and drops the file once the last handle goes away, which is
+        what POSIX gives an unlinked-but-open file for free.
+        """
+        handle = _kernel32.CreateFileW(
+            path,
+            _GENERIC_READ | _GENERIC_WRITE,
+            _FILE_SHARE_ALL,
+            None,
+            _CREATE_NEW if create else _OPEN_EXISTING,
+            _FILE_ATTRIBUTE_NORMAL | _FILE_FLAG_DELETE_ON_CLOSE,
+            None,
+        )
+        if handle == _INVALID_HANDLE_VALUE:
+            err = ctypes.get_last_error()
+            if err in (_ERROR_FILE_EXISTS, _ERROR_ALREADY_EXISTS):
+                raise FileExistsError(err, "region file already exists", path)
+            raise OSError(err, f"CreateFileW({path}) failed")
+        return msvcrt.open_osfhandle(handle, os.O_RDWR)
+
+else:
+
+    def _open_region_fd(path: str, create: bool) -> int:
+        if create:
+            return os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        return os.open(path, os.O_RDWR)
 
 
 def _region_path(engine_id: str) -> str:
@@ -262,19 +318,12 @@ class SharedOffloadRegion:
                 self.fd = None
                 self._open_win_section(engine_id, creator_memory_check)
             else:
-                if _IS_WINDOWS:
-                    # A previous run that could not unlink a mapped file leaves it
-                    # behind; a fresh region must not join that stale mapping. The
-                    # unlink fails harmlessly while another process still maps it.
-                    _unlink_quietly(self.mmap_path)
                 try:
-                    self.fd = os.open(
-                        self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
-                    )
+                    self.fd = _open_region_fd(self.mmap_path, create=True)
                 except FileExistsError:
-                    # Joiner path — another worker won O_EXCL. Reopen and wait
-                    # for the file to reach expected size.
-                    self.fd = os.open(self.mmap_path, os.O_RDWR)
+                    # Joiner path — another worker created the region first.
+                    # Reopen and wait for the file to reach expected size.
+                    self.fd = _open_region_fd(self.mmap_path, create=False)
                     _wait_for_file_size(self.fd, self.total_size_bytes)
                     logger.info("Opened existing mmap file %s", self.mmap_path)
                 else:
@@ -599,11 +648,7 @@ class SharedOffloadRegion:
             except Exception:
                 logger.warning("Failed to close fd %s", self.fd, exc_info=True)
             self.fd = None
-        if (
-            self._creator
-            and not _use_win_section()
-            and getattr(self, "mmap_path", None)
-        ):
+        if self._creator and not _IS_WINDOWS and getattr(self, "mmap_path", None):
             try:
                 os.unlink(self.mmap_path)
                 logger.info("Removed mmap file %s", self.mmap_path)

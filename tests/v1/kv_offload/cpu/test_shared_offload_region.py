@@ -825,6 +825,25 @@ def test_cleanup_non_creator_all_effects(iid):
         _cleanup_file(path)
 
 
+@pytest.mark.skipif(not _IS_WINDOWS, reason="delete-on-close is the Windows file mode")
+def test_file_removed_when_last_worker_closes(iid):
+    """Nothing may be left in the temp directory once the region is released.
+
+    The file is opened with FILE_FLAG_DELETE_ON_CLOSE so a killed process cannot
+    strand a region-sized file; the name has to stay resolvable until the last
+    worker closes, which is what lets a joiner attach at all.
+    """
+    first = _make_region(iid)
+    path = first.mmap_path
+    second = _make_region(iid, rank=1)
+
+    assert os.path.exists(path), "the name must survive while workers hold it"
+    first.cleanup()
+    assert os.path.exists(path), "one worker closing must not drop the region"
+    second.cleanup()
+    assert not os.path.exists(path), "the last close must remove the file"
+
+
 def test_cleanup_idempotent(iid):
     """Calling cleanup() twice must not raise any exception."""
     r = _make_region(iid)
