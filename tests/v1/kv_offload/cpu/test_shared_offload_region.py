@@ -7,6 +7,7 @@ import ctypes
 import errno
 import mmap
 import os
+import sys
 import threading
 import time
 import uuid
@@ -23,6 +24,15 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
 )
 
 PAGE_SIZE = mmap.PAGESIZE
+_IS_WINDOWS = sys.platform == "win32"
+
+# These cases assert Linux semantics the Windows port deliberately does not
+# have: a /dev/shm path, unlinking a region while it is still mapped, madvise,
+# and multiprocessing children that fork.
+_posix_only = pytest.mark.skipif(
+    _IS_WINDOWS,
+    reason="POSIX-only: /dev/shm paths, unlink-while-mapped, madvise, or fork",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +391,7 @@ def test_create_next_worker_view_multi_tensor_layout(iid):
         del raw, ta, tb
 
 
+@_posix_only
 def test_create_next_worker_view_multiprocess_slots(iid):
     """Each worker process calls create_next_worker_view and writes distinct data;
     the parent verifies each slot lands at the correct interleaved offset."""
@@ -489,6 +500,7 @@ def test_file_has_correct_size(iid):
         assert os.path.getsize(r.mmap_path) == 4 * PAGE_SIZE
 
 
+@_posix_only
 def test_madvise_success_selects_madvise_population(iid, monkeypatch):
     """A successful probe must keep using MADV_POPULATE_WRITE — the fallback
     helper must never be invoked on a kernel that accepts the advice.
@@ -629,6 +641,7 @@ def test_fallback_populate_write_preserves_bytes_and_faults_pages():
         mmap_obj.close()
 
 
+@_posix_only
 def test_madvise_unexpected_oserror_propagates(iid, monkeypatch):
     """Only EINVAL triggers the fallback.  Other OSErrors (e.g. EIO) must
     propagate out of __init__, not be silently masked by the fallback branch.
@@ -691,6 +704,7 @@ def test_multi_worker_race_shared_memory_visible(iid):
         _cleanup_file(regions[0].mmap_path)
 
 
+@_posix_only
 def test_multiprocess_race_construct_and_write(iid):
     """N processes race to construct the same SharedOffloadRegion, each writes
     fill_value = rank+1 into their slot; parent verifies interleaved layout."""
@@ -834,6 +848,9 @@ def host_register(monkeypatch):
     monkeypatch.setattr(gpu_worker, "MAX_HOST_REGISTER_CHUNK_BYTES", 7 * PAGE_SIZE)
     monkeypatch.setattr(gpu_worker, "CudaRTLibrary", lambda: cudart)
     monkeypatch.setattr(region_module.torch.cuda, "cudart", lambda: torch_cudart)
+    if _IS_WINDOWS:
+        # Windows ships with pinning off; these cover the opt-in path.
+        monkeypatch.setenv("VLLM_KV_OFFLOAD_PIN_MMAP", "1")
     return cudart, torch_cudart
 
 
@@ -956,6 +973,7 @@ def test_wait_for_file_size_timeout(tmp_path):
         os.close(fd)
 
 
+@_posix_only
 @pytest.mark.skip_global_cleanup
 def test_wait_for_file_size_rejects_unlinked_file(tmp_path):
     path = tmp_path / "unlinked.mmap"
@@ -1003,6 +1021,7 @@ def test_creator_memory_check_runs_only_for_creator(iid):
         _cleanup_file(creator.mmap_path)
 
 
+@_posix_only
 def test_insufficient_space_raises_clear_error(monkeypatch):
     """A failed creator capacity check must clean up and give a clear error."""
     import vllm.v1.kv_offload.cpu.shared_offload_region as region
@@ -1041,6 +1060,7 @@ def test_insufficient_space_raises_clear_error(monkeypatch):
     )
 
 
+@_posix_only
 def test_ftruncate_failure_cleans_up_creator(monkeypatch):
     """A failed creator ftruncate must close and unlink before re-raising."""
     import vllm.v1.kv_offload.cpu.shared_offload_region as region
@@ -1077,6 +1097,7 @@ def test_ftruncate_failure_cleans_up_creator(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+@_posix_only
 def test_backing_file_unlinked_after_barrier(iid):
     """The file must exist until the barrier releases (late joiners need the
     name) and be gone right after, so no exit path can leak it."""
@@ -1108,6 +1129,7 @@ def test_barrier_failure_unlinks_creator_and_raises(iid):
     assert not os.path.exists(path)
 
 
+@_posix_only
 @pytest.mark.parametrize("replicated", [False, True])
 def test_mp_barrier_unlinks_file_and_survives_sigkill(iid, replicated):
     """With a real cross-process barrier every worker maps one shared inode,
