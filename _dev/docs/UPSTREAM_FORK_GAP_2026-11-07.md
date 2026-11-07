@@ -758,3 +758,45 @@ kv_offload_store_size_count 16
 否则 FlashInfer 采样器 JIT 的 `CreateProcess` 会失败；NCCL 走
 `VLLM_NCCL_SO_PATH=C:\nccl-windows\install\bin\nccl.dll`，日志里应出现
 `Using ['PYNCCL'] all-reduce backends`。
+
+### B11. 让 Windows 在最后一个 worker 关闭时自己删掉区域文件
+
+B10 那次 TP=2 里最刺眼的一条：**每次跑完都留一个和区域一样大的文件**（这次 535 MB，
+配置 2 GiB 的话就是 2 GiB），只能等下一次启动的 sweep 去收。根因是 Windows 不允许
+删除还有映射的文件，原来的实现只能「留着，下次启动再删」。
+
+改用 `FILE_FLAG_DELETE_ON_CLOSE` 之后就等价于 POSIX 的「unlink 后仍可读写」：
+
+- 名字在有 worker 持有期间**一直可以按名字打开**，所以晚到的 worker 照样能 join；
+- 最后一个 handle 关闭时内核自动删文件 —— 连强杀都不用管。
+
+实现上是把 `os.open` 换成 `CreateFileW`（`GENERIC_READ|GENERIC_WRITE`、
+`FILE_SHARE_READ|WRITE|DELETE`、`FILE_FLAG_DELETE_ON_CLOSE`），再用
+`msvcrt.open_osfhandle` 转回 fd 交给 `mmap`；`_open_region_fd(path, create)` 在
+POSIX 上仍是 `os.open`。
+
+**顺带必须去掉的一步**：原来在打开前会 `_unlink_quietly(self.mmap_path)`，用来清上一次
+的残留。加了 `FILE_SHARE_DELETE` 之后这个 unlink 会**对着活着的区域成功**，把名字从
+目录里摘掉，后续 worker 就 join 不上了 —— 第一次跑测试就是三条用例（`joiner_flag_not_set`、
+`cleanup_non_creator_all_effects`、`creator_flag_set_on_first_open`）同时红，才定位到它。
+现在删残留交给 delete-on-close，`_sweep_stale_regions` 只负责老版本/老实现留下的文件。
+
+`cleanup()` 里 creator 显式 unlink 的那段在 Windows 上也一并关掉（同样会摘名字），
+交给内核。
+
+验证：`test_file_removed_when_last_worker_closes`（第一个 worker 关闭后文件仍在、
+最后一个关闭后文件消失），加上真起一次 TP=2 然后**强杀**全部进程 —— `%TEMP%` 里
+`vllm_offload_*.mmap` 数量 **0**（改之前是每跑一次留一个）。
+
+### B12. UMBP 那三个 commit：决定不做
+
+按上次说的先看耦合度，结论是**不做**，理由两条，都查过了：
+
+1. **上游自己也还没接上**。`git grep UMBPStoreConnector` 在整个上游 `vllm/` 里只命中
+   `umbp/__init__.py` 自己 —— 没有任何 factory/registry 引用它。序列到分叉点为止只有
+   `[1/10]`、`[2/10]`、`[3/10]`、`[4/10]` 四个 commit（`a97d19d792`、`82b7dad5e3`、
+   `c0f9fff649`、`51d43b3683`），剩下 6 个还不存在；
+2. 因此拿 1~4 进来只会得到**约 5k 行没人能调用的代码**（part 1 本身是纯新增 8 个文件
+   1797 行，part 2/4 还是测试），运行期收益为 0，却要跟着上游后续 5~10 一起改。
+
+等上游把 backend 接上（`kv_connector` 能被选到）再整链一次性拿，那时才有意义。
