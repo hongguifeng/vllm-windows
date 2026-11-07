@@ -329,8 +329,8 @@ git log --no-merges --format='%h|%ad|%an|%s' --date=short flash-next-win..origin
 | 组 | commits | 内容 | 收益 | 成本 |
 | --- | --- | --- | --- | --- |
 | 事件元数据 | `70fc359d25` #57453、`6af9fc27fc` #59855、`550c1cbb8b` #59703 | 批量转换和占位事件里 offload 元数据 / group 分类被丢掉 | **正确性**：tier 侧的指标与命中判定不再失真 | **三条已处理**：`70fc359d25` 树上已有；另两条已落地 |
-| 恢复与重启 | `921ed7fa11` #60810、`a64fc94081` #60574、`6f51433838` #63010（CLEAN）、`14aefcd4f9` #62929 | resume 后 block table 没重置、同 step 的新 load 被覆盖、store cursor 不复位、cache reset 后 promotion 提前放行 | **正确性**：会话续写/重启不串味 —— 我们的 tier 正在做续写 | 一条 CLEAN，三条重切 |
-| 供给与背压 | `2b1f75c80f` #61780、`02653fa22c` #59140、`e113018f50` #61050、`1d3f05aadb` #63652 | 二层 store 失败当背压、按比例丢弃算错、LRU 批量 store 丢运行中前缀、把滑窗块当有效块存 | **稳定性**：写盘/写二层失败时不至于雪崩或丢请求前缀 | 四条重切 |
+| 恢复与重启 | `921ed7fa11` #60810、`a64fc94081` #60574、`6f51433838` #63010（CLEAN）、`14aefcd4f9` #62929 | resume 后 block table 没重置、同 step 的新 load 被覆盖、store cursor 不复位、cache reset 后 promotion 提前放行 | **正确性**：会话续写/重启不串味 —— 我们的 tier 正在做续写 | 三条已落地；#62929 依赖我们不存在的 backpressure 子系统 |
+| 供给与背压 | `2b1f75c80f` #61780、`02653fa22c` #59140、`e113018f50` #61050、`1d3f05aadb` #63652 | 二层 store 失败当背压、按比例丢弃算错、LRU 批量 store 丢运行中前缀、把滑窗块当有效块存 | **稳定性**：写盘/写二层失败时不至于雪崩或丢请求前缀 | `e113018f50`、`1d3f05aadb` 已落地；另两条要先补 `23e26e0588`(#50045) 的整个 backpressure 模块 |
 | pin / 共享内存 | `2bea22002d` #58497（CLEAN）、`5341b5ba7d` #59544、`483e0c24c7` #59545、`21f4b6dc84` #59546 | 用 worker rank 选共享槽位、只 pin 自己的槽位、pre-fault 分摊到多 worker、region 拆成多个 shm 文件 | **正确性 + 启动时间**：TP≥2 时槽位选错是必踩项；大 region 预填充不再串行 | 两条已落地；#59544 卡在上游 host_register 重构，且我们在 Windows 上默认不 pin；#59546 是 Linux 专属 |
 | 单点（全 CLEAN） | `1757f6720c` #61390、`503e4e16ad` #63126、`8c6e770a1c` #63655、`18f8f96025` #59862 | 已发布的 fs block 视为已存、异步 lookup 迭代器异常、对象键按 `blocks_per_chunk` 命名、cache reset 释放 pending pin | **正确性**：边界条件 | 全部 CLEAN |
 
@@ -562,3 +562,58 @@ hack 全部拿掉。
 共享区换命名 section 那件事（B4.1）仍建议单独一轮做，且要先补 `test_shared_offload_region.py`
 的 Windows 期望：当前树上这个文件是 **14 failed / 35 passed / 2 skipped**，失败集中在
 `madvise` 选择、`ftruncate` 清理、barrier 后 unlink、mp+sigkill 这些纯 Linux 语义的用例上。
+
+### B7. 第四批（恢复与重启、供给与背压）
+
+#### B7.1 新增落地
+
+| commit | 来源 | 说明 |
+| --- | --- | --- |
+| `7df7e64bf1` | `6f51433838` #63010 | 请求从 token 0 重启时复位 store cursor（CLEAN） |
+| `29d1273dd0` | `921ed7fa11` #60810 | 续写会话的 block table 在新回合整体替换而不是追加（两个 connector 都改） |
+| `652cc8c68d` | `a64fc94081` #60574 | 同 step 内 preempt+reload 时，本 step 新发出的 load 不被当成待 flush 的 store |
+| `2f1401ce5e` | `1d3f05aadb` #63652 | 含 null block 的滑窗 chunk 不落盘 |
+| `ba61e3584c` | `e113018f50` #61050 | LRU 批量 store 不再丢掉运行中请求的前缀 |
+
+`29d1273dd0` 把 `utils.yield_req_data` 的第三个返回值从「是否被抢占」换成「是否是整张表」
+（`is_full_table`），三个消费者都跟着改；`nixl/base_scheduler.py` 忽略该位，不受影响。
+
+`652cc8c68d` 里上游用 `assert any_job.is_store or any_job.is_sync_load`，而我们的
+`TransferJobStatus` 没有 `is_sync_load`（sync-load 是上游另一个 PR 带来的）。
+我们的 load 创建点仍是「没有其他 job 时才发」，所以剩下的必然是 store，断言收敛成
+`assert any_job.is_store` 并写了注释说明来由。
+
+`2f1401ce5e` 的冲突正好压在 store-on-evict 那段：上游在 `new_offload_keys.append` 前插了
+null-block 守卫，我们的 HEAD 在同一位置有 `if defer_store: _register_evict_chunk(...)`。
+合并顺序是**先守卫、再延迟登记、最后 append** —— 含 null block 的 chunk 既不该立即存，
+也不该登记为待驱逐。
+
+#### B7.2 三条因依赖缺失而暂缓
+
+`2b1f75c80f`(#61780)、`02653fa22c`(#59140)、`14aefcd4f9`(#62929) 全部依赖
+`vllm/v1/kv_offload/tiering/backpressure.py`，而上游是在 `23e26e0588`(#50045，
+**2026-09-18**) 才加的这个模块 —— 和我们的分叉点同一天，我们这边从没拿到过，
+`git grep backpressure` 在 `vllm/v1/kv_offload/` 下零命中。
+
+所以这三条不是「重切」而是「先补一个子系统再改」。它们解决的是二层 tier 写失败时的
+背压与按比例丢弃，只有在启用 secondary tier 时才有意义；只跑 host（CPU）tier 时不受影响。
+建议等真要上二层 tier 时，把 `23e26e0588` 当作一次功能移植单独评估。
+
+#### B7.3 验证范围说明
+
+`tests/v1/kv_connector/unit/test_offloading_connector.py` 是 e2e 套件（12 个用例，要现成
+下载 Llama-3.2-1B / gemma-3-1b / mamba-130m / Falcon-H1-0.5B / mamba-1.4b 等模型），
+在本机跑会卡在模型获取上，**本轮没有跑**。
+
+有效信号：
+
+| 测试 | 结果 |
+| --- | --- |
+| `tests/v1/kv_offload`（除 `cpu/test_shared_offload_region.py`） | **561 passed / 15 failed / 2 skipped**（15 条基线同挂） |
+| `offloading_connector/test_scheduler.py` | **316 passed / 3 既有失败** |
+| `simple_kv_offload/test_scheduler.py` | **55 passed** |
+| `kv_offload/cpu/test_manager.py` + `cpu/policies` | **75 passed** |
+
+那 15 条是 4 个 `test_canonical_layout::test_cross_topology_roundtrip` 加 11 个
+`test_fs_tier`（文件系统二层 tier 的 `O_DIRECT` / POSIX 文件语义），已用
+「reset 到上一 commit 跑同一批 → 恢复」确认基线一致。
