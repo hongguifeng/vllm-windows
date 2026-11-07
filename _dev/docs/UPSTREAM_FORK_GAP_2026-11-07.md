@@ -559,9 +559,9 @@ hack 全部拿掉。
 和「供给与背压」（`2b1f75c80f`、`02653fa22c`、`e113018f50`、`1d3f05aadb`）走 —— 这两组正是
 续写/异常路径，和我们 tier 的现状对得上。做之前先按 B6.3 的方式查重，并注意 `6f51433838` 是 CLEAN。
 
-共享区换命名 section 那件事（B4.1）仍建议单独一轮做，且要先补 `test_shared_offload_region.py`
-的 Windows 期望：当前树上这个文件是 **14 failed / 35 passed / 2 skipped**，失败集中在
-`madvise` 选择、`ftruncate` 清理、barrier 后 unlink、mp+sigkill 这些纯 Linux 语义的用例上。
+共享区那件事（B4.1）见 B8：测试补齐了（42 passed / 12 skipped），section backing 也做了，
+但**默认仍是文件** —— section 按整个大小吃 Windows 的 commit 上限，和你正在查的 1455
+是同一笔账，所以只留成 opt-in。
 
 ### B7. 第四批（恢复与重启、供给与背压）
 
@@ -617,3 +617,83 @@ null-block 守卫，我们的 HEAD 在同一位置有 `if defer_store: _register
 那 15 条是 4 个 `test_canonical_layout::test_cross_topology_roundtrip` 加 11 个
 `test_fs_tier`（文件系统二层 tier 的 `O_DIRECT` / POSIX 文件语义），已用
 「reset 到上一 commit 跑同一批 → 恢复」确认基线一致。
+
+### B8. 共享区：先让测试在 Windows 上有意义，再加第二种 backing
+
+#### B8.1 测试从 14 挂到全绿
+
+`tests/v1/kv_offload/cpu/test_shared_offload_region.py` 一直断言 Linux 语义：
+`/dev/shm` 路径、**映射期间 unlink 文件**（Windows 直接 WinError 32）、`madvise`
+探测、fork 出来的子进程。原来 **14 failed / 35 passed / 2 skipped**，其中两个
+multiprocessing 用例还会把整个文件拖到一个跑不完的状态（133 s，看起来像卡死）。
+
+处理方式：
+
+- 9 条纯 POSIX 语义的用例在 Windows 上 `skipif`，reason 写明具体是哪一种；
+- 4 条 pinning 用例改成走真实开关：`VLLM_KV_OFFLOAD_PIN_MMAP=1`（Windows 默认关）；
+- 现在 **42 passed / 12 skipped，10 s**。这 12 个 skip 是「Windows 上没有这个语义」，
+  不是「没测」，仍然覆盖了 creator/joiner、跨 worker 布局、populate 分片、清理。
+
+#### B8.2 新增第二种 backing（opt-in）
+
+`VLLM_KV_OFFLOAD_WIN_SECTION=1` 时，共享区改成**pagefile 支撑的命名 section**：
+`CreateFileMappingW(INVALID_HANDLE_VALUE, ..., name)` + `MapViewOfFile`，
+creator 由 `GetLastError() == ERROR_ALREADY_EXISTS(183)` 判定（等价于 POSIX 的
+O_EXCL 选举，但没有等待循环、没有残留文件）；映射对象用一个只暴露 `buffer()`
+和 `close()` 的 `_WinSection` 包装，代码里只有一个 `_as_buffer()` 分支要顾。
+
+**默认仍然是文件**，原因是账算不过来：section 会在创建时按整个大小占用 Windows
+的 commit 上限，未开大 pagefile 时直接 1455；文件 backing 没有这个要求。所以要的是
+「有得选」而不是「换掉」。1455 会翻译成一句人话（调大 pagefile 或去掉这个环境变量）。
+
+验证（`_dev/_scratch/check_win_section.py`，两种 backing 各跑一遍）：
+creator 各一个、写入互相可见、creator 先 close 之后另一边的映射仍然可读；
+pytest 里也加了一条 `test_win_section_backing_shares_writes`。
+
+**没有做的事**：没有做成默认、没有在 2 卡上真跑一次 TP=2 的 KV tier。`_WinSection`
+的 `MapViewOfFile` 地址是进程内的，跨进程共享靠的是同名 section —— 单进程内的
+验证过了，跨进程的等价断言就是上面那条 swap 掉 backing 的用例，但真正的双卡起服务
+还没试。
+
+### B9. 验证环境的一个坑（影响之前所有批次的可信度）
+
+#### B9.1 发现
+
+跑共享区那个 opt-in 改动时，traceback 里的路径是
+`.venv-flashnext\Lib\site-packages\vllm\...`，而不是 checkout。查下来：
+
+```text
+site-packages\vllm\            真实目录，2026-10-21 的快照，没有当天任何改动
+site-packages\vllm-...dist-info\direct_url.json = file:///D:/code/vllm-windows
+```
+
+也就是说这个 venv 曾经是 editable 安装，后来被一次**非 editable 的安装覆盖**，
+`site-packages\vllm` 变成一个真实的旧目录。它不影响 checkout 里的 git 状态，
+但会**静默地赢在 import 优先级上**：
+
+- `python -m pytest` / `python -m vllm...`：cwd 在 `sys.path[0]`，用的是 checkout ✓
+- `python <某个脚本>.py`：`sys.path[0]` 是脚本所在目录，用的是 site-packages 的旧副本 ✗
+- `vllm` 控制台脚本：同理，用的是旧副本 ✗
+
+我用的 `_dev/_scratch/run_test.py` 属于第三种，所以**本文件 B6.2、B7.3 里那些
+「N passed」全部是对 10-21 的旧副本测出来的**。那些数字不是假的（测试文件本身在
+checkout 里，确实跑了），但它们证明不了当天改的源码。
+
+#### B9.2 修正与复测
+
+`run_test.py` 现在在 pytest 之前把 checkout 插到 `sys.path[0]`，并支持
+`CHECK_VLLM_PATH=1` 打印实际 import 到哪个文件。用修好的 runner 复测：
+
+| 测试 | 旧副本结果 | checkout 结果 |
+| --- | --- | --- |
+| `tests/v1/kv_offload`（全目录） | 561 passed / 15 failed | **602 passed / 15 failed / 14 skipped** |
+| `offloading_connector/test_scheduler.py` | 316 passed / 3 failed | **316 passed / 3 failed**（同三条既有失败） |
+| `core/test_kv_cache_utils.py` + `core/test_single_type_kv_cache_manager.py` + `simple_kv_offload/test_scheduler.py` | — | **232 passed / 1 failed**（既有 mamba pp 那条） |
+| `qwen4_exp/test_qsa_reference.py` + `test_qsa_pre_indexer.py`（GPU 1） | — | **72 passed / 17 failed** |
+
+QSA 那 17 条也在基线（`f9efbcd8c1`，QSA 移植之前）复现：**17 failed / 71 passed**，
+移植后 72 passed、失败数不变 —— 移植只多过一个、没有引入新失败。
+
+结论：**四项已落地批次的结论不变**，只是当时的原始数字要用上表替换。
+`site-packages\vllm` 这个旧副本本身建议清掉（重装 editable 或删目录），否则从
+子目录跑任何脚本都会拿到旧代码；这件事没有替你做，因为它动的是你本机的环境。
