@@ -159,9 +159,11 @@ D=256 时累加器 `acc[64, 256]` 是 16384 个 fp32，4 个 warp（128 线程�
 > `_verify_source_unchanged` 到底认哪个文件变了。
 >
 > 另外两件顺带的事：那个脚本原来一见到 marker 就报 `already patched`，名字列表后来增加
-> 时旧块永远不会更新（这次正是靠改成"整块重写"才没漏）；`-Flash-Next` 的 venv 里
-> 同样注册了这个 uuid，`fix_compile_key_knobs.py --check` 对它是 `WOULD`，
-> 但那个服务没有启动时跑补丁的钩子，所以只记在这里。
+> 时旧块永远不会更新（这次正是靠改成"整块重写"才没漏）；它还会对着**已经忽略**的树报
+> `WOULD`。查了 Flash-Next 的 venv（0.1.dev21672）：那个 uuid 上游早修了，它已经在
+> `ignored_factors` 里，两个进程的 `compile_factors()` 摘要都是 `b8f1ffabf3aaacdb`、
+> 键里没有它 —— **那边不用改**，是脚本的提示误导。现在脚本会先看 `ignored_factors`
+> 再决定，对它是 `OK ... nothing to strip`。
 >
 > **调试打印的坑**：`VLLM_SPEC_ATTN_DEBUG` 原来会 `seqused_k[:n].tolist()`，这是一次
 > D2H 拷贝，**CUDA graph capture 期间会直接失败**

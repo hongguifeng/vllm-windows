@@ -70,6 +70,25 @@ PATCHED_TAIL = """        # [fix_compile_key_knobs] Knobs this tree registers on
 """
 
 
+def _ignored_region(source: str) -> str:
+    """Text of the ``ignored_factors = {...}`` literal, or "" when it is absent."""
+    pos = source.find("ignored_factors")
+    if pos < 0:
+        return ""
+    start = source.find("{", pos)
+    if start < 0:
+        return ""
+    depth = 0
+    for i in range(start, len(source)):
+        if source[i] == "{":
+            depth += 1
+        elif source[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : i + 1]
+    return ""
+
+
 def _block_region(source: str) -> tuple[int, int] | None:
     """Span of the block a previous run inserted, or None.
 
@@ -112,10 +131,21 @@ def patch_one(pkg_dir: Path, *, check_only: bool = False) -> str:
 
     block = PATCHED_TAIL + "".join(f'        "{n}",\n' for n in present)
     region = _block_region(source)
+    if region is not None and source[region[0] : region[1]] == block:
+        return f"OK     {target} (already patched)"
+
+    # A tree can register a knob and already ignore it (0.1.dev21672 ships the
+    # shm-name fix upstream, which is where Flash-Next lands). Say so instead of
+    # reporting work that would be a no-op.
+    ignored = _ignored_region(source)
+    if all(f'"{n}"' in ignored for n in present):
+        return (
+            f"OK     {target}: all {len(present)} registered runtime knobs are"
+            " already in ignored_factors (nothing to strip)"
+        )
+
     if region is not None:
         start, end = region
-        if source[start:end] == block:
-            return f"OK     {target} (already patched)"
         if check_only:
             return f"WOULD  {target} (refresh the knob list)"
         patched = source[:start] + block + source[end:]
