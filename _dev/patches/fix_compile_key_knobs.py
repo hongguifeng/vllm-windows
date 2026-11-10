@@ -19,9 +19,12 @@ The names below are the ones this install actually defines, checked against the
 file before editing: `VLLM_ENGINE_STALL_SENTINEL_S` (a daemon-thread timeout),
 `VLLM_PREFIX_CACHE_RETENTION_INTERVAL` (a block-manager policy that
 `CacheConfig.compute_hash` already leaves out of the hash), `VLLM_MARLIN_REPACK_STAGED`
-(a load-time staging buffer) and the two Marlin int8 layer regexes (a load-time
-layer selection). `VLLM_MARLIN_INPUT_DTYPE` stays hashed on purpose: it changes
-the activation dtype a compiled graph is built around.
+(a load-time staging buffer), the two Marlin int8 layer regexes (a load-time
+layer selection) and the four split-KV verify-attention knobs (Triton launch
+shape and a debug print; the launch is re-captured into the CUDA graphs run on
+every boot, so no compiled artifact encodes them).
+`VLLM_MARLIN_INPUT_DTYPE` stays hashed on purpose: it changes the activation
+dtype a compiled graph is built around.
 
 Usage:
     fix_compile_key_knobs.py <vllm_package_dir> [<vllm_package_dir> ...]
@@ -43,6 +46,15 @@ RUNTIME_ONLY = [
     "VLLM_MARLIN_REPACK_STAGED",
     "VLLM_MARLIN_INT8_INCLUDE_RE",
     "VLLM_MARLIN_INT8_EXCLUDE_RE",
+    # Per-process uuid that names an mm_processor shared-memory segment. This is
+    # the one that mattered most: it made every process hash differently, so the
+    # compile cache never hit at all -- ~102 s of compilation on every boot.
+    "VLLM_OBJECT_STORAGE_SHM_BUFFER_NAME",
+    "VLLM_SPEC_ATTN_BLOCK_M",
+    "VLLM_SPEC_ATTN_TILE",
+    "VLLM_SPEC_ATTN_WARPS",
+    "VLLM_SPEC_ATTN_NSEG",
+    "VLLM_SPEC_ATTN_DEBUG",
 ]
 
 ANCHOR = """        "VLLM_CACHE_ROOT",
@@ -58,20 +70,39 @@ PATCHED_TAIL = """        # [fix_compile_key_knobs] Knobs this tree registers on
 """
 
 
+def _block_region(source: str) -> tuple[int, int] | None:
+    """Span of the block a previous run inserted, or None.
+
+    The block is the marker comment plus one `"VLLM_..."` line per name, sitting
+    right after the anchor. Rewriting that whole span (instead of only inserting
+    when absent) is what lets the name list grow later: the knobs migrated into
+    this file in two batches, and a stale copy would keep invalidating the cache.
+
+    Membership is by exact line, not by shape: `ignored_factors` is a long list of
+    `        "VLLM_..."` entries and a prefix test walks straight through all of
+    them (it ate 75 lines of a checked-out tree once).
+    """
+    pos = source.find(MARKER)
+    if pos < 0:
+        return None
+    start = source.rfind("\n", 0, pos) + 1
+    ours_comments = set(PATCHED_TAIL.splitlines())
+    ours_names = {f'        "{n}",' for n in RUNTIME_ONLY}
+    end = start
+    for line in source[start:].splitlines(keepends=True):
+        if line.rstrip("\n") in ours_comments or line.rstrip("\n") in ours_names:
+            end += len(line)
+        else:
+            break
+    return start, end
+
+
 def patch_one(pkg_dir: Path, *, check_only: bool = False) -> str:
     target = pkg_dir / REL_PATH
     if not target.is_file():
         return f"SKIP   {target} (no such file)"
 
     source = target.read_text(encoding="utf-8")
-    if MARKER in source:
-        return f"OK     {target} (already patched)"
-    if source.count(ANCHOR) != 1:
-        return (
-            f"FAIL   {target}: compile_factors ignore-list anchor matched "
-            f"{source.count(ANCHOR)} times (expected 1) -- upstream changed, "
-            "re-derive the patch"
-        )
     present = [n for n in RUNTIME_ONLY if f'"{n}"' in source]
     if not present:
         return (
@@ -79,12 +110,27 @@ def patch_one(pkg_dir: Path, *, check_only: bool = False) -> str:
             " does not carry the patches that define them"
         )
 
-    patched = ANCHOR + PATCHED_TAIL + "".join(f'        "{n}",\n' for n in present)
-    source = source.replace(ANCHOR, patched, 1)
-    if check_only:
-        return f"WOULD  {target}"
+    block = PATCHED_TAIL + "".join(f'        "{n}",\n' for n in present)
+    region = _block_region(source)
+    if region is not None:
+        start, end = region
+        if source[start:end] == block:
+            return f"OK     {target} (already patched)"
+        if check_only:
+            return f"WOULD  {target} (refresh the knob list)"
+        patched = source[:start] + block + source[end:]
+    else:
+        if source.count(ANCHOR) != 1:
+            return (
+                f"FAIL   {target}: compile_factors ignore-list anchor matched "
+                f"{source.count(ANCHOR)} times (expected 1) -- upstream changed, "
+                "re-derive the patch"
+            )
+        if check_only:
+            return f"WOULD  {target}"
+        patched = source.replace(ANCHOR, ANCHOR + block, 1)
 
-    target.write_text(source, encoding="utf-8", newline="\n")
+    target.write_text(patched, encoding="utf-8", newline="\n")
     try:
         py_compile.compile(str(target), doraise=True)
     except py_compile.PyCompileError as exc:

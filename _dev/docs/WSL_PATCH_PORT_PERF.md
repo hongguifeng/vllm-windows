@@ -35,7 +35,7 @@
 
 **`marlin-int8-negative-scales` 对本 checkpoint 是必需的，不是可选。** 我实际读了权重验证：
 
-```
+```text
 model.language_model.layers.0.mlp.gate_proj.weight_scale   neg=352953/696320
 model.language_model.layers.0.mlp.down_proj.weight_scale   neg=351300/696320
 negative group scales: 1511115/2990080 = 50.5%
@@ -140,7 +140,7 @@ negative group scales: 1511115/2990080 = 50.5%
 
 **W4A8、W4A16 两个配置的贪心输出逐字符一致：**
 
-```
+```text
 'The capital of France is' -> 'Paris.\nThe capital of Germany is Berlin.\nThe capital of Italy is Rome...'
 '2 + 2 ='                  -> '4, 4 + 4 = 8, 8 + 8 = 16, 16 + 16 = 32, 32 + 32 = 64, 6...'
 'Water boils at'           -> '100°C at sea level, but at higher altitudes, the boiling point decreases...'
@@ -150,7 +150,7 @@ negative group scales: 1511115/2990080 = 50.5%
 
 ### `no-output-token-reservation` 实测（`_dev/test/_test_token_reserve.py`）
 
-```
+```text
 max_model_len    = 16384
 max_tokens asked = 8000        ->  stock 只允许 16384 - 8000 = 8384 prompt tokens
 actual prompt    = 14441 tokens   (超出 stock 限制 6057 tokens)
@@ -164,7 +164,7 @@ RESULT: ACCEPTED
 
 同一份日志里每请求一行（这正是它加的东西）：
 
-```
+```text
 INFO [scheduler.py:2067] Request finished: req 0-a2e3ee19 finish_reason=length
      prompt_tokens=14441 generated_tokens=1943 elapsed_s=162.15
 ```
@@ -203,7 +203,9 @@ python D:\code\vllm-windows\_dev\patches\port_wsl_patches.py --check  # 只看�
 - **视觉（多模态）路径** —— 全程 `language_model_only`
 - **`sampler-small-topk-fast-softmax` 的收益** —— 已移植（第二批），但需要带 top_k/top_p
   的采样负载才测得出来；本次基准用贪心
-- **`spec-decode-attn` 的收益** —— 已移植（第二批），但需要 MTP + 长上下文的服务端场景
+- **`spec-decode-attn` 的收益** —— 已移植（第二批），但需要 MTP + 长上下文的服务端场景。
+  **已补测（2026-11-10）**：内核形状按 170HX 调优后 C1 每层 −24~26%、端到端每步 −3.7%@32K /
+  −9.6%@115K，C2~C8 也还有 4~6%，见 `HYPERQWEN_CMP170HX_MERGE_2026-11-10.md` §3
 - **长上下文（200k）下 W4A8 的表现** —— 本次基准固定在 16384
 
 ---
@@ -277,7 +279,7 @@ int8 tensor core 的理论优势就越难兑现 —— 与第一批里 W4A8 在 
 对照组（5 条补丁在场、开关全关）与第一批基线一致：
 
 | | 第一批基线 | 本批对照 |
-|---|---|---|
+| --- | --- | --- |
 | prefill 8.8k | 1 247.6 t/s | 1 275.8 t/s |
 | decode bs=1 | 50.9 t/s | 50.7 t/s |
 | batch prefill | 1 290.3 t/s | 1 294.0 t/s |
@@ -296,7 +298,7 @@ python D:\code\vllm-windows\_dev\patches\port_wsl_patches.py --check      # 只�
 新增开关（都默认关，除 sampler 的 draft 截断默认开）：
 
 | 环境变量 | 默认 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `VLLM_PREFILL_ATTN` | `""`（关） | `int8` / `fp16` 启用 hd256 Triton prefill 内核 |
 | `VLLM_SPEC_DECODE_ATTN` | `0`（关） | 1 启用投机解码 split-KV verify 内核 |
 | `VLLM_SPEC_DECODE_ATTN_QMAX` | `0` | 该内核的 query-token 上限（0 = 1 + num_speculative_tokens） |

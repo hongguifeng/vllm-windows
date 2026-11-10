@@ -446,7 +446,10 @@ if (-not $NoPatches -and -not $DryRun) {
     Invoke-Logged $py -Arguments @("$PATCHES\fix_pinned_kv_empty_cache.py", $SITEVLLM, "$REPO\vllm"); $rcs += $script:LastRc
     Invoke-Logged $py -Arguments @("$PATCHES\fix_gdn_accepted_bound.py", $SITEVLLM, "$REPO\vllm"); $rcs += $script:LastRc
     Invoke-Logged $py -Arguments @("$PATCHES\fix_bench_sse_keepalive.py", $SITEVLLM, "$REPO\vllm"); $rcs += $script:LastRc
-    Invoke-Logged $py -Arguments @("$PATCHES\fix_compile_key_knobs.py", $SITEVLLM, "$REPO\vllm"); $rcs += $script:LastRc
+    # Site dir only: this one edits `ignored_factors`, and the checked-out tree is a
+    # tracked file -- patching it there shows up as a dirty `vllm/envs.py` on every
+    # boot while changing nothing at run time (the service imports from site-packages).
+    Invoke-Logged $py -Arguments @("$PATCHES\fix_compile_key_knobs.py", $SITEVLLM); $rcs += $script:LastRc
     $bad = $rcs | Where-Object { $_ -ne 0 }
     if ($bad) { Write-Host "WARNING: a patch step returned $($bad -join ', ')" -ForegroundColor Yellow }
 }
