@@ -621,6 +621,14 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
             dtype=self.weight.dtype,
             device=self._uva_weight.device,
         )
+        # Host-computed n-gram ids arrive on the CPU, but the lookup kernel
+        # reads them from the device; keep one staging slice next to the rows.
+        self._host_ids_staging = torch.empty(
+            max_total_tokens * self.etp_data_parallel_size,
+            num_ngram_heads,
+            dtype=torch.long,
+            device=self._uva_weight.device,
+        )
         self._output_dim = num_ngram_heads * self.embedding_dim
 
     def allocate_embedding_weight(
@@ -680,6 +688,14 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
         """Gather ETP IDs and launch their UVA lookup on the side stream."""
         slot_size, _ = self._get_dp_gather_slot(ngram_ids.shape[0])
         gathered_ids = self._gather_dp_ids(ngram_ids, slot_size)
+        if gathered_ids.device.type != "cuda":
+            staged = self._host_ids_staging
+            if staged.shape[0] >= gathered_ids.shape[0] and (
+                staged.shape[1] == gathered_ids.shape[1]
+            ):
+                gathered_ids = staged[: gathered_ids.shape[0]].copy_(gathered_ids)
+            else:
+                gathered_ids = gathered_ids.to(staged.device, non_blocking=True)
         active_output = self._prefetch_buffer[: gathered_ids.shape[0]]
         prefetch_stream = self._prefetch_stream
         prefetch_stream.wait_stream(torch.cuda.current_stream())

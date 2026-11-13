@@ -1002,3 +1002,46 @@ decode 每 1680 token（`block_size`）才产生一个 block，每步几乎不�
 
 取舍：tier 买的是"GPU 淘汰后仍能复用前缀"（多轮 agent、固定长 system prompt）；
 代价是 prefill 慢 7~17%、16 GiB 内存、16 GiB 写盘。默认建议第二个服务关掉。
+
+### 12.11 主机表 + host ids：重启崩在 CPU ids，补 H2D 暂存（2026-11-13）
+
+现象：`-PleHostRam` 每次重启都挂在 `profile_run` 的 `_dummy_run(2048)` 上
+
+```text
+ValueError: PLE prefetch output must match the input shape, weight dtype,
+and input device
+```
+
+调用链：`model._start_layer_ple_prefetch` → `ple_layer.py:163` → `ngram_embedding.py:1140`
+→ `Qwen4ExpPLEPinnedHostEmbedding.start_prefetch` → `_lookup(output=active_output)`。
+加诊断后打出来的实参：
+
+| 量 | 值 |
+|---|---|
+| ids | `(2048, 16) torch.int64` **cpu** |
+| output（`_prefetch_buffer` 切片） | `(2048, 16, 160) float8_e4m3fn cuda:0` |
+| `_prefetch_buffer` | `(2048, 16, 160) float8_e4m3fn cuda:0`，`max_total_tokens=2048`、`etp=1` |
+
+形状、dtype 都对，只有 device 不等：`_lookup` 的校验是 `output.device != input_ids.device`，
+而 host ids 分支（`VLLM_PLE_HOST_IDS=1`）在 CPU 上算 `compute_ngram_ids`，ids 天然留在主机；
+Triton 查表核也读不了 CPU 指针。`ple_ssd.py` 的 `start_prefetch` 自己消费 CPU ids，
+所以 `-PleRamCache`（菜单 [4]）一直没事，缺这步的只有 pin 表这条路。
+
+为什么"以前能跑"：11-04/05 那批 `weight_device=cpu, pinned=True` 的日志（各自跑完
+20/62/29 次请求）全是 host ids 转默认之前起的进程，env 仍是 0，且一直没有重启过；
+§11.13 预告了这次重启，只是当时不知道缺的是什么。
+
+修复（`vllm/models/qwen4_exp/nvidia/ngram_embedding.py`，+16 行）：
+
+1. `__init__` 加一块 `_host_ids_staging`：`(max_total_tokens × etp, heads) int64`、
+   放在 device 上，2048 × 16 × 8 B = 256 KiB。
+2. `start_prefetch` 里 ids 不在 CUDA 时先 `staged[:rows].copy_(gathered_ids)`
+   （超出容量才退回 `.to(device)`），再走原来的 side-stream 查表；拷贝排在
+   `prefetch_stream.wait_stream(...)` 之前，与 §12.9 的取行调度同序。
+
+代价：每步 256 KiB H2D，相对 47.68 GiB 表的取行量可忽略。
+验证：`VLLM_PLE_HOST_IDS=1`、GPU1:9393 用 375 s 起到 `/health` 200，中文问答连贯。
+
+回滚：`-NoPleHostIds` 即回到 §12.8 的 GPU ids 配置（生产 222.8 tok/s 那次），无需改代码；
+两条路都通，默认保留 host ids（散文 +8~14%，见 §11.14）。启动器菜单 [1]（直接回车）
+就是这条：GPU1、:9393、主机内存表、host ids 开。
