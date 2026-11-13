@@ -78,7 +78,9 @@ while ($true) {
     Write-Host '  [9] 停止全部 vLLM 服务'
     Write-Host '  [0] 退出'
     Write-Host ''
-    $choice = Read-Choice '请选择 [0-9]' '0'
+    Write-Host '  直接回车 = [1] Flash-Next 3bpw 主机内存表 -> GPU1 :9393' -ForegroundColor Green
+    Write-Host ''
+    $choice = Read-Choice '请选择 [0-9]' '1'
     if ($choice -eq '0') { return }
 
     if ($choice -eq '8') {
@@ -147,8 +149,8 @@ while ($true) {
     $preview = Read-Choice '只预览命令、不启动? [y/N]' 'n'
     if ($preview -notlike 'y') {
         if (-not (Test-GpuUsable $gpu)) { Read-Host '按回车返回' | Out-Null; continue }
-        $ok = Read-Choice '继续? [y/N]' 'n'
-        if ($ok -notlike 'y') { continue }
+        $ok = Read-Choice '继续? [Y/n]' 'y'
+        if ($ok -like 'n*') { continue }
         Write-Host '  启动中（就绪前通常 5-6 分钟，下面每 15 秒一行进度）...' -ForegroundColor DarkGray
     }
 
