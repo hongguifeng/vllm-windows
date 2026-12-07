@@ -6,7 +6,8 @@ $models = @(
     @{ Key = '1'; Mode = 'host'; Label = 'Flash-Next 3bpw  FP8 表 -> 主机内存（最快，作为共享表的所有者）' },
     @{ Key = '2'; Mode = 'ssd';  Label = 'Flash-Next 3bpw  BF16 表 -> SSD（默认，可双服务）' },
     @{ Key = '3'; Mode = '27b';  Label = 'Qwen3.8-27B W4A16 -> GPU0 推荐' },
-    @{ Key = '4'; Mode = 'ram';  Label = 'Flash-Next 3bpw  复用 [1] 常驻内存的表 -> 第二个服务（省内存）' }
+    @{ Key = '4'; Mode = 'ram';  Label = 'Flash-Next 3bpw  复用 [1] 常驻内存的表 -> 第二个服务（省内存）' },
+    @{ Key = '5'; Mode = 'qwen4'; Label = 'Qwen4-35B-A3B FP8  1M 上下文 + MTP3 投机（需要一张 >=70 GiB 的卡）' }
 )
 
 function Show-Gpus {
@@ -72,7 +73,7 @@ while ($true) {
     Write-Host '==========================================================' -ForegroundColor Cyan
     Show-Gpus
     Write-Host ''
-    Write-Host '  模型（GPU0 只有 24G，只能跑 27B；Flash-Next 只能上 1/2）:'
+    Write-Host '  模型（27B 要 GPU0；Flash-Next 要 64G 卡；Qwen4-35B 要 70 GiB 以上的卡）:'
     foreach ($m in $models) { Write-Host ('  [{0}] {1}' -f $m.Key, $m.Label) }
     Write-Host '  [8] 停止端口上的服务'
     Write-Host '  [9] 停止全部 vLLM 服务'
@@ -100,10 +101,29 @@ while ($true) {
     if (-not $model) { continue }
     $mode = $model.Mode
 
-    $defaultPort = switch ($mode) { '27b' { '8000' } 'ram' { '9394' } default { '9393' } }
+    $defaultPort = switch ($mode) { '27b' { '8000' } 'ram' { '9394' } 'qwen4' { '8100' } default { '9393' } }
     $port = Read-Choice "端口 [$defaultPort]" $defaultPort
 
-    if ($mode -eq '27b') {
+    $qwen4MaxLen = '1048576'
+    if ($mode -eq 'qwen4') {
+        Write-Host ''
+        Write-Host '  Qwen4-35B-A3B 需要 ~38 GiB 权重 + KV，至少要一张 70 GiB 的卡。'
+        Show-Gpus
+        $gpu = Read-Choice 'GPU [0]' '0'
+        if ($gpu -notmatch '^\d+$') { Write-Host '  [错误] GPU 编号必须是数字。' -ForegroundColor Red; Start-Sleep 2; continue }
+        $totalMiB = 0
+        $rawTotal = & nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i $gpu 2>$null
+        if ($rawTotal) { [void][int]::TryParse((($rawTotal | Select-Object -First 1) + '').Trim(), [ref]$totalMiB) }
+        if ($totalMiB -and $totalMiB -lt 71680) {
+            Write-Host ("  [错误] GPU{0} 只有 {1:N0} MiB；这个 checkpoint 需要约 38 GiB 权重，装不下。" -f $gpu, $totalMiB) -ForegroundColor Red
+            Read-Host '按回车返回' | Out-Null
+            continue
+        }
+        Write-Host ''
+        Write-Host '  上下文: [1] 1048576（默认，1M 请求并发 1.43x）  [2] 262144（约 3 倍并发）'
+        $ctx = Read-Choice '上下文 [1]' '1'
+        if ($ctx -eq '2') { $qwen4MaxLen = '262144' }
+    } elseif ($mode -eq '27b') {
         Write-Host ''
         Write-Host '  GPU: [0] RTX 3090 24G（推荐）  [1] CMP 170HX #1  [2] CMP 170HX #2'
         $gpu = Read-Choice 'GPU [0]' '0'
@@ -146,6 +166,9 @@ while ($true) {
     if ($mode -eq 'ram') {
         Write-Host '  注意: 本服务不再复制整张表，只映射 :9393 已在内存里的那份（不占固定内存预算）。' -ForegroundColor Yellow
     }
+    if ($mode -eq 'qwen4') {
+        Write-Host '  注意: 文本模式（--language-model-only），MTP3 + index_share；1M 上下文约 1.44M token 池。' -ForegroundColor Yellow
+    }
     $preview = Read-Choice '只预览命令、不启动? [y/N]' 'n'
     if ($preview -notlike 'y') {
         if (-not (Test-GpuUsable $gpu)) { Read-Host '按回车返回' | Out-Null; continue }
@@ -154,12 +177,19 @@ while ($true) {
         Write-Host '  启动中（就绪前通常 5-6 分钟，下面每 15 秒一行进度）...' -ForegroundColor DarkGray
     }
 
-    $script = if ($mode -eq '27b') { Join-Path $repo 'start_qwen38_27b.ps1' } else { Join-Path $repo 'start_qwen38_flash_next.ps1' }
-    $launcherTimeout = if ($mode -eq '27b') { '480' } else { '720' }
+    $script = if ($mode -eq '27b') {
+        Join-Path $repo 'start_qwen38_27b.ps1'
+    } elseif ($mode -eq 'qwen4') {
+        Join-Path $repo 'start_qwen4_35b.ps1'
+    } else {
+        Join-Path $repo 'start_qwen38_flash_next.ps1'
+    }
+    $launcherTimeout = if ($mode -eq '27b') { '480' } elseif ($mode -eq 'qwen4') { '900' } else { '720' }
     $argv = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $script,
         '-Port', $port, '-Gpu', $gpu, '-Force', '-TimeoutSec', $launcherTimeout)
     if ($mode -eq 'host') { $argv += @('-Model', $fp8, '-PleHostRam') }
     if ($mode -eq 'ram') { $argv += @('-Model', $fp8, '-PleRamCache') }
+    if ($mode -eq 'qwen4') { $argv += @('-MaxLen', $qwen4MaxLen) }
     if ($preview -ieq 'y') { $argv += '-DryRun' }
     Write-Host ('> powershell ' + ($argv -join ' ')) -ForegroundColor DarkGray
 
